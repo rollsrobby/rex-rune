@@ -17,8 +17,8 @@ use rex_rune::{
     layout::{Divider, shell_layout},
     platform::local::{default_socket_endpoint, env_endpoint},
     settings::{
-        Host, NoticePosition, Settings, TerminalThemeChoice, endpoint_label, local_host_label,
-        terminal::OptionSides, validate_host,
+        Host, NoticePosition, Settings, TerminalThemeChoice, endpoint_label,
+        interface::CloseConfirm, local_host_label, terminal::OptionSides, validate_host,
     },
     terminal_theme::{TerminalTheme, ThemeDirs, ThemeInfo},
 };
@@ -45,6 +45,8 @@ pub struct HostState {
     pub keymap_notices: HashSet<String>,
     /// Sessions awaiting a block inventory on this connection.
     pub(super) session_close_checks: HashSet<String>,
+    /// Remote URL budget for this saved host, retained across connection epochs.
+    pub(super) url_opens: super::remote::UrlOpenRate,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -74,6 +76,7 @@ pub struct Workspace {
     pub images: Option<rune::ImageCache>,
     pub options: Options,
     pub settings: Settings,
+    force_close_confirmation: bool,
     pub settings_path: PathBuf,
     /// Tests: the private folder this window's settings file lives in, removed with the
     /// window. A relaunch on the same path borrows the first window's folder and owns none.
@@ -108,9 +111,18 @@ pub struct Workspace {
     pub claimed: HashSet<(HostId, String)>,
     pub handle: AppHandle<Workspace>,
     pub window_focused: bool,
-    /// Whether Rex draws the window's frame (`platform::chrome`): its own close button and
+    /// Whether Rex draws the window's frame (`platform::chrome`): its own window buttons and
     /// resize bands. Headless tests draw it on every platform unless they turn it off.
     pub own_frame: bool,
+    /// The window's own buttons as the desktop lays them out (`platform::chrome::buttons`):
+    /// Close alone at the right until a desktop names another layout.
+    pub window_buttons: super::platform::chrome::buttons::ButtonLayout,
+    /// What the window system said of the window when the view last ran: whether it is
+    /// maximized, and whether it can minimize and maximize.
+    pub window_state: std::cell::Cell<super::window_controls::WindowState>,
+    /// The window buttons pressed, in order.
+    #[cfg(test)]
+    pub window_presses: Vec<super::platform::chrome::buttons::Button>,
     /// Whether the toolbar is the window's title bar (`platform::chrome::UNIFIED`, macOS):
     /// one shorter row beside the traffic lights, holding a lone pane's header too. Headless
     /// tests draw the separate toolbar unless they turn it on.
@@ -163,9 +175,11 @@ pub struct Workspace {
     pub title: String,
     #[cfg(test)]
     pub opened_links: Vec<String>,
-    /// (active tab and its place, pane width, sidebar open, chips in the bar) when the active
-    /// tab was last revealed.
-    pub last_tab: (Option<(String, usize)>, i32, bool, u8),
+    #[cfg(test)]
+    pub(super) url_opener_result: Option<fn() -> Result<(), super::platform::open::LaunchUrlError>>,
+    /// (active tab and its place, pane width, sidebar open, chips in the bar, what the window
+    /// buttons take of the bar's two ends) when the active tab was last revealed.
+    pub last_tab: (Option<(String, usize)>, i32, bool, u8, [i32; 2]),
     pub reveal_tab_again: bool,
     pub tab_strip: TabStrip,
     pub tab_pos: rune::Live<[f32; 2]>,
@@ -336,6 +350,7 @@ impl Workspace {
             images: None,
             options,
             settings,
+            force_close_confirmation: false,
             settings_path: path,
             #[cfg(test)]
             test_folder: None,
@@ -367,6 +382,10 @@ impl Workspace {
             handle,
             window_focused: true,
             own_frame: cfg!(test) || super::platform::chrome::OWN_FRAME,
+            window_buttons: Default::default(),
+            window_state: Default::default(),
+            #[cfg(test)]
+            window_presses: Vec::new(),
             unified_title: !cfg!(test) && super::platform::chrome::UNIFIED,
             option_choice: !cfg!(test) && super::platform::keys::OPTION_COMPOSES,
             us_layout: None,
@@ -391,7 +410,9 @@ impl Workspace {
             title: "Rex".into(),
             #[cfg(test)]
             opened_links: Vec::new(),
-            last_tab: (None, 0, false, 0),
+            #[cfg(test)]
+            url_opener_result: None,
+            last_tab: (None, 0, false, 0, [0; 2]),
             reveal_tab_again: false,
             tab_strip: TabStrip::default(),
             tab_pos: rune::Live::new([0.; 2]),
@@ -436,6 +457,9 @@ impl Workspace {
             downloads: Default::default(),
             prompts: Default::default(),
         };
+        // A window that opens with its default buttons has no change of theirs to reveal a
+        // tab for.
+        this.last_tab.4 = super::window_controls::widths(&this);
         this.init_updates();
         if let Some(error) = theme_error {
             this.notify(format!("{error:#}; following the server's colours"));
@@ -547,6 +571,7 @@ impl Workspace {
             prefetch: HashSet::new(),
             keymap_notices: HashSet::new(),
             session_close_checks: HashSet::new(),
+            url_opens: Default::default(),
         }
     }
 
@@ -885,12 +910,14 @@ impl Workspace {
                 );
                 continue;
             }
-            super::actions::run(
-                self,
-                &queued.action.action,
-                queued.action.args.as_ref().unwrap_or(&Value::Null),
-                tx,
-            );
+            self.with_close_confirmation(|s| {
+                super::actions::run(
+                    s,
+                    &queued.action.action,
+                    queued.action.args.as_ref().unwrap_or(&Value::Null),
+                    tx,
+                );
+            });
         }
         if let Some(copy) = clipboard
             && self.window_focused
@@ -2021,20 +2048,38 @@ impl Workspace {
         panel.anchor = Some((anchor.0 / scale, anchor.1 / scale));
     }
 
+    pub(super) fn skip_close_confirmation(&self) -> bool {
+        !self.force_close_confirmation
+            && self.settings.interface.close_confirm == CloseConfirm::Never
+    }
+
+    /// Returned actions and ambiguous keyboard targets keep the existing prompt.
+    fn with_close_confirmation(&mut self, run: impl FnOnce(&mut Self)) {
+        let previous = std::mem::replace(&mut self.force_close_confirmation, true);
+        run(self);
+        self.force_close_confirmation = previous;
+    }
+
     /// Ctrl Shift W: closes the focused pane of a split tab, or the tab when it has one pane.
-    /// Both ask first.
     pub fn close_focused(&mut self, tx: &mut Tx) {
         let Some(window) = self.model().window() else {
             return;
         };
         let panes = window.layers.iter().flat_map(|l| &l.blocks).count();
         let id = window.window_id.clone();
+        // Only bypass confirmation when the focused block belongs to this tab.
         if panes > 1
             && let Some(target) = self.focused_block().and_then(|b| self.target(&b))
+            && (!self.skip_close_confirmation()
+                || rex_rune::layers::layer_of(window, &target.block).is_some())
         {
             self.perform(Intent::Pane(target, PaneAction::Close), tx);
         } else if let Some(id) = id {
-            self.perform(Intent::CloseWindow(id), tx);
+            if panes > 1 {
+                self.with_close_confirmation(|s| s.perform(Intent::CloseWindow(id), tx));
+            } else {
+                self.perform(Intent::CloseWindow(id), tx);
+            }
         }
     }
 
@@ -2199,10 +2244,26 @@ impl Workspace {
     }
 
     fn close_session(&mut self, target: SessionTarget, tx: &mut Tx) {
-        let host = &mut self.hosts[target.host];
-        if host.session_close_checks.contains(&target.session) {
+        if self.hosts[target.host]
+            .session_close_checks
+            .contains(&target.session)
+        {
             return;
         }
+        if self.skip_close_confirmation() {
+            let epoch = self.hosts[target.host].model.connection_epoch;
+            self.close_panel(tx);
+            self.send(
+                target.host,
+                HostCommand::Close {
+                    kind: HumanClose::Session,
+                    payload: json!({"session_id": target.session}),
+                    epoch: Some(epoch),
+                },
+            );
+            return;
+        }
+        let host = &mut self.hosts[target.host];
         if host.model.connected
             && host
                 .model
@@ -2363,17 +2424,25 @@ impl Workspace {
                 self.panel.as_mut().unwrap().target = Some(target);
             }
             PaneAction::Close => {
+                let payload = json!({"session_id":target.session,"block_id":target.block});
+                if self.skip_close_confirmation() {
+                    self.close_panel(tx);
+                    self.send(
+                        target.host,
+                        HostCommand::Close {
+                            kind: HumanClose::Pane,
+                            payload,
+                            epoch: None,
+                        },
+                    );
+                    return;
+                }
                 let title = format!("Close {} in {}?", target.name, target.tab);
                 let description = format!(
                     "Ends the program in this pane on {}. Closing the app itself keeps programs running.",
                     self.settings.hosts[target.host].label
                 );
-                self.confirm(
-                    &title,
-                    "block.close",
-                    json!({"session_id":target.session,"block_id":target.block}),
-                    &description,
-                );
+                self.confirm(&title, "block.close", payload, &description);
                 self.panel.as_mut().unwrap().target = Some(target);
             }
             PaneAction::Reconnect => {
@@ -2472,9 +2541,10 @@ impl Workspace {
         );
         if sessions {
             let selected = self.entries().iter().position(|e| e.current).unwrap_or(0);
-            let panel = self.panel.as_mut().unwrap();
-            panel.selected = selected;
-            panel.reveal = true;
+            // By its identity, as the keyboard leaves it: the highlight opens on the session
+            // on screen and stays on it if Rex reorders the list before a key is pressed.
+            self.select_row(selected);
+            self.panel.as_mut().unwrap().reveal = true;
         }
     }
 
@@ -2590,6 +2660,10 @@ impl Workspace {
         // Rune can no longer deliver DragEnd to a row once its popover unmounts.
         if matches!(panel.as_ref().map(|p| &p.kind), Some(PanelKind::Downloads)) {
             self.downloads.dragging = None;
+        }
+        // Nor the release of a switcher row's drag, whose rows leave with the switcher.
+        if self.rearrange.in_switcher() {
+            self.cancel_rearrange();
         }
         panel
     }

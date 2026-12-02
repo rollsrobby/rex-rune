@@ -7,8 +7,8 @@ use super::{
     panel::{Intent, SettingsSection},
     settings_kit::{
         INSET, NAV_WIDTH, PANEL_HEIGHT, PANEL_WIDTH, Segment, button, card, disclosure, footnote,
-        page, row_frame, section, segmented, select_row, setting, stepper, theme_popup,
-        unavailable,
+        page, row_frame, section, segmented, select_row, select_row_with_notes, setting, stepper,
+        theme_popup, unavailable,
     },
     theme::*,
     widgets::{Pill, glyph},
@@ -16,7 +16,7 @@ use super::{
 };
 use rex_rune::settings::{
     NoticePosition, NotificationsConfig, PaneDensity, PaneHeader,
-    interface::{InterfaceConfig, ToolbarBehavior},
+    interface::{CloseConfirm, InterfaceConfig, ToolbarBehavior},
 };
 use rune::{El, KeyEvent, PointerButton, ScrollPos, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::Switch;
@@ -37,6 +37,10 @@ const TOOLBARS: [ToolbarBehavior; 3] = [
     ToolbarBehavior::OnHover,
     ToolbarBehavior::Hidden,
 ];
+
+/// The Close confirmation choices, in the order the control lists them.
+const CLOSE_CONFIRMS: [CloseConfirm; 2] = [CloseConfirm::Always, CloseConfirm::Never];
+const NO_UNDO_CLOSE_NOTE: &str = "Closes without undo are permanent.";
 
 fn header_fade_switch(
     key: &str,
@@ -340,7 +344,43 @@ fn interface(s: &Workspace) -> El {
                         .build(k)
                         .key("tabs-fill"),
                 ),
+                setting(
+                    "Number tabs",
+                    "Each tab's position, as Go to tab counts it.",
+                    Switch::new(s.settings.interface.tab_numbers)
+                        .label("Number tabs")
+                        .hide_label()
+                        .on_toggle(|s: &mut Workspace| {
+                            s.settings.interface.tab_numbers = !s.settings.interface.tab_numbers;
+                            s.reveal_tab_again = true;
+                            s.save();
+                        })
+                        .build(k)
+                        .key("tab-numbers"),
+                ),
             ])],
+        ),
+        section(
+            "Closing",
+            [card([select_row_with_notes(
+                "close-confirm",
+                "Ask before closing",
+                match s.settings.interface.close_confirm {
+                    CloseConfirm::Always => "Panes, tabs, sessions and floating layers.",
+                    CloseConfirm::Never => NO_UNDO_CLOSE_NOTE,
+                },
+                &["Always", "Never"],
+                &[None, Some(NO_UNDO_CLOSE_NOTE)],
+                CLOSE_CONFIRMS
+                    .iter()
+                    .position(|c| *c == s.settings.interface.close_confirm)
+                    .unwrap_or_default(),
+                |s, i, _| {
+                    s.settings.interface.close_confirm =
+                        CLOSE_CONFIRMS[i.min(CLOSE_CONFIRMS.len() - 1)];
+                    s.save();
+                },
+            )])],
         ),
         section(
             "Downloads",
@@ -671,7 +711,11 @@ fn host_card(s: &Workspace, i: usize, last: bool) -> El {
     }
     rows.push(setting(
         "Remote control",
-        "Let rex do and other clients on this host change the view and mute tabs in this window.",
+        if super::platform::open::URL_SUPPORTED {
+            "Let rex commands and other clients on this host change the view, mute tabs, and open web links on this computer."
+        } else {
+            "Let rex do and other clients on this host change the view and mute tabs in this window."
+        },
         Switch::new(host.remote_control)
             .label(format!("Remote control for {}", host.label))
             .hide_label()

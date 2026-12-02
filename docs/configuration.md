@@ -89,7 +89,7 @@ these pages:
   evidence](parity-2026-11/M3.3-server-settings.md).
 - **Interface**: chrome theme, zoom, toolbar visibility, pane density, pane
   headers, active-pane outline, header fading, sidebar, tab position, tab icon
-  count, tab fill, download folder and notice corner.
+  count, tab fill, close confirmation, download folder and notice corner.
 - **Terminal**: font picker, style, size, Advanced font settings and ordered
   fallbacks, pane padding, theme, cursor, selection, sequence hints, each host's
   default shell and generated titles.
@@ -165,6 +165,15 @@ titles](parity-2026-11/generated-titles.md).
 
 ## Interface
 
+**Ask before closing** in Interface → Closing (`interface.close_confirm`) applies
+to panes, tabs, sessions and floating layers, including Close other panes/tabs.
+**Always** is the default: it keeps the existing confirmations and still closes
+a verified-empty session without asking. **Never** (`"never"`) closes the
+captured target without asking. Uncached tabs and close actions returned by a
+server still require confirmation when offered. Closes without undo are
+permanent. Closing the app leaves server programs running. The default is
+omitted from the settings file, and unknown values fall back to **Always**.
+
 **Toolbar visibility** in Interface settings (`interface.toolbar`) offers **Always
 show** (`"always"`, the default and fallback for unknown values), **Show on
 hover** (`"on_hover"`) and **Hidden** (`"hidden"`). The latter two give the
@@ -179,6 +188,18 @@ Commands (`Ctrl Shift P`, including Close app) remain keyboard recovery paths;
 close a panel with Escape first. Your window manager's configured Move and Close
 keys still work with no titlebar visible. Bindings remain removable/rebindable.
 [M2.7 scope and checks](plans/m2.7-toolbar-visibility.md).
+
+**Window buttons** on Linux follow the desktop's button layout; there is no setting
+in Rex. The toolbar ends in Close alone by default. Where the desktop's Settings
+portal answers GNOME's `org.gnome.desktop.wm.preferences` `button-layout` (GNOME
+Tweaks' Titlebar Buttons, or `gsettings set org.gnome.desktop.wm.preferences
+button-layout 'appmenu:minimize,maximize,close'`), the toolbar draws the buttons it
+names at the end it names, on X11 and Wayland, and follows a change without a
+restart. A button the window system rules out is left out, so a tiling compositor
+keeps Close alone. KDE Plasma's own layout is not read. The buttons belong to the
+toolbar: with the toolbar hidden they are hidden too, and Close app stays in
+Commands. A double click on the toolbar's empty space maximizes or restores the
+window. [Decision, checks and limits](window-buttons.md).
 
 In Interface settings, **Pane density → Compact** removes outer borders, shadows,
 rounded corners, gaps and outer margins, and, unless Pane headers says otherwise,
@@ -219,8 +240,9 @@ limits](parity-2026-11/M2.7-header-fading.md).
 
 A pane's header shows its program's icon, then its name, a `Zoomed` chip while it
 fills its tab, its program's activity, and four buttons: Split right, Split down,
-Zoom (or Restore) and Close. The buttons act on that pane, focused or not; Close
-asks first, naming the pane, tab and host. Zoom is dimmed on the only pane of a
+Zoom (or Restore) and Close. The buttons act on that pane, focused or not.
+With **Always** (the default), Close asks first, naming the pane, tab and host.
+With **Never**, Close acts immediately. Zoom is dimmed on the only pane of a
 tab, and the header's Close is dimmed on the last pane of a session (one tab with
 one pane), as in Rex for macOS; the pane menu, Commands and the tab's menu still
 close it. **Pane headers** (`pane_header`) chooses where headers are: **Auto**
@@ -251,6 +273,15 @@ attached, it reads their layouts with read-only `session.view` requests, one at 
 time, for expanded hosts while the sidebar shows tabs; it never attaches them or
 opens their terminals, and a failed read is retried after 1, 5 and then every 30
 seconds. **Top** keeps tabs in the toolbar.
+
+**Number tabs** in Interface → Sidebar and tabs is off by default
+(`interface.tab_numbers`; the key is written only while it is `true`). When on,
+each tab shows its position before its icons, in the toolbar and in sidebar tab
+rows. It is the number `client.tab.goto` takes, counting from 1 in the session's
+tab order, so a tab that moves takes the number of its new place. Sidebar rows
+keep one column for the session's widest number, so icons and names stay in line
+past nine tabs; with **Tabs fill available space** a pill's floor includes the
+number. Local chrome only: no terminal is resized and nothing is sent.
 
 **Show tab icons** in Interface → Sidebar and tabs saves a count from 0 to 5
 (`interface.tab_icon_count`, default 1), with a small live preview. Zero removes

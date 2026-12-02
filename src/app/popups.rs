@@ -1,6 +1,7 @@
 //! List popups: the session switcher, the host step, Commands and the pane and tab menus. No scrim;
 //! an outside press dismisses and is consumed.
 use super::{
+    drag,
     input::{list_key, rename_key},
     keycaps::keycap,
     panel::{Intent, PaneAction, PanelKind},
@@ -104,6 +105,20 @@ pub(super) fn dismiss_layer() -> El {
         .on_press_tx(|s: &mut Workspace, tx: &mut Tx| dismiss(s, tx))
         .on_secondary_press(|s: &mut Workspace, _, tx| dismiss(s, tx))
 }
+
+/// Measure in both row styles so moving selection never clips an option.
+fn row_text_width(label: &str) -> f32 {
+    rune::text::measure(label, &[], medium(13.), None)
+        .0
+        .max(rune::text::measure(label, &[], ui(13.), None).0)
+}
+
+/// What a row takes besides its label, measured: the surface's shadow insets, the scroller's
+/// scrollbar column, the row's own padding, the check's column and the chevron's with their
+/// gaps. A list sized `label + this` draws every option whole.
+const LIST_ROW_CHROME: f32 = 87.;
+/// A little room past the measured text, so rounding never cuts the last character.
+const LIST_LABEL_ROOM: f32 = 2.;
 
 /// A press outside a list closes it; one opened from a Settings control goes back to Settings.
 fn dismiss(s: &mut Workspace, tx: &mut Tx) {
@@ -262,8 +277,22 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
     let discover = matches!(panel.kind, PanelKind::Discover);
     let width = (if matches!(panel.kind, PanelKind::Chromes(_)) {
         272.
-    } else if values {
-        220.
+    } else if let PanelKind::Choice(choice) = &panel.kind {
+        // Keep ordinary short lists at 220 pt; only widen for a long option.
+        let widest = choice
+            .options
+            .iter()
+            .map(|option| row_text_width(option))
+            .chain(
+                choice
+                    .notes
+                    .iter()
+                    .flatten()
+                    .map(|note| rune::text::measure(note, &[], ui(11.), None).0),
+            )
+            .fold(0., f32::max);
+        let max_width = if choice.notes.is_empty() { 340. } else { 380. };
+        (widest.ceil() + LIST_ROW_CHROME + LIST_LABEL_ROOM).clamp(220., max_width)
     } else if pane || matches!(panel.kind, PanelKind::ShortcutMenu) {
         280.
     } else if sessions || matches!(panel.kind, PanelKind::SshAgents) {
@@ -290,7 +319,8 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                 s.title_session[0] + s.title_session[2] - width
             }
         } else if sessions {
-            MARGIN + 38.
+            // Under the identity chip, past the sidebar toggle.
+            super::window_controls::left_width(s) + 38.
         } else if pane {
             vw - 450.
         } else {
@@ -387,6 +417,17 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
     let mut section = None;
     let grouped = s.query().is_empty();
     for (i, entry) in entries.iter().enumerate() {
+        let subtitle = match &panel.kind {
+            PanelKind::Choice(choice) => choice.notes.get(i).copied().flatten(),
+            _ => None,
+        };
+        let height = if entry.footer {
+            28.
+        } else if subtitle.is_some() {
+            40.
+        } else {
+            row_height
+        };
         let key = entry.group_key.as_ref().unwrap_or(&entry.group);
         if !entry.footer && *key != group_key {
             section = None;
@@ -499,7 +540,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                         }
                         _ => None,
                     },
-                    subtitle: None,
+                    subtitle,
                     label: &entry.label,
                     detail: &entry.detail,
                     detail_max_w: match &entry.action {
@@ -511,7 +552,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                     },
                     tone: entry.tone,
                     keys: &entry.keys,
-                    height: if entry.footer { 28. } else { row_height },
+                    height,
                     // The Add host list marks an added machine with its chip instead.
                     check: (sessions || checks || (entry.current && !discover))
                         .then_some(entry.current),
@@ -536,16 +577,26 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                 move |s: &mut Workspace, tx: &mut Tx| s.perform(action.clone(), tx),
             );
             if let Some((host, session)) = switcher_session {
+                let item = drag::Item::Switcher(s.hosts[host].id, session.clone());
                 r = r.on_secondary_press(move |s: &mut Workspace, _, _| {
                     s.start_rename(host, session.clone())
                 });
+                // Dragged like its sidebar row: the same handle, slop, cues and request.
+                // Only while the list is the order to drag in; otherwise the row is as it
+                // was, with no handler to take a gesture it would refuse.
+                if s.switcher_drags(host) {
+                    if s.rearrange.dimmed(&item) {
+                        r = r.opacity(drag::DIM);
+                    }
+                    r = drag::attach(s.rearrange.measure_item(r, item.clone()), item);
+                }
             }
             r
         };
         if entry.footer {
             footer = footer.child(r);
         } else {
-            let h = row_height + 1.;
+            let h = height + 1.;
             spans.push((
                 y,
                 y + h,
@@ -608,8 +659,11 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
         // Rows leave under a short fade, not a hard cut above the hint.
         .scroll_edge_fade(10.)
         .child(list);
+    let switcher = matches!(panel.kind, PanelKind::Picker(true));
+    if switcher {
+        scroller = s.rearrange.measure_rail(scroller, drag::Rail::Switcher);
+    }
     if overflow {
-        let switcher = matches!(panel.kind, PanelKind::Picker(true));
         scroller = scroller.on_scroll_offset(fx.watch(width - 6., view_h, move |offset, max| {
             if offset >= max - 1. {
                 return if sessions {

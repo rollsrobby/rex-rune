@@ -40,9 +40,12 @@ client, launcher and icons, never the `rex` server.
   become tabs. Searchable switcher (`Ctrl K`), optional sidebar, Back/Forward
   history, server-side focus history (API 19+, across panes, tabs and sessions)
   and a `<tab> - <session> · <host>` window title.
-- **Tab management.** Tabs close behind a confirmation, rename, mute, reorder in
-  server order, close others or fill the toolbar; optional generated program and
-  directory titles.
+- **Tab management.** Close, rename, mute, reorder in server order, close other
+  tabs or fill the toolbar; optional generated program and directory titles, and
+  optional tab numbers (each tab's position, the index **Go to tab** takes).
+  Close confirmation defaults to **Always**. Choose **Never** under Settings →
+  Interface → Closing to close captured panes, tabs, sessions and floating
+  layers without asking.
 - **Panes.** Splits right, left, down, up or best fit; resize, balance, move to a
   tab, zoom, swap, rename, copy the pane ID, close and focus by direction.
   Headers show the pane's own program icon before its name, its activity word
@@ -85,7 +88,8 @@ client, launcher and icons, never the `rex` server.
   bundled IBM Plex Mono and Symbols Nerd Font, font size and live metrics.
 - **Layout and interface.** Zoom, independent padding, density, pane outline,
   header fading, tab icon count and colour, tab fill, toolbar visibility, full
-  screen, and a Linux borderless window; on macOS the toolbar is the title row
+  screen, and a Linux borderless window whose Close, Minimize and Maximize
+  buttons follow the desktop's button layout; on macOS the toolbar is the title row
   and Option can act as Alt, compose, or differ by side.
 - **Activity.** OSC 7501 reports program status; terminal BEL separately marks
   unseen bells. OSC 9;4 draws progress; program icons mark tabs and headers.
@@ -99,7 +103,7 @@ client, launcher and icons, never the `rex` server.
   recording, with host-defined modes, the innermost active one named in a chip,
   and multi-key sequences. Commands lists actions; Rex action compatibility is
   a focused subset, not Mac parity.
-- **Remote control and script prompts.** Remote control is off by default for every host; eight view-only actions can zoom panes and switch the display to the requesting host, and `client.tab.mute` can mute or unmute a named tab on that host unattended, while none can type, use the clipboard, open dialogs, change interface zoom or act on another host. On API 17+ hosts, Lua scripts and actions can ask `rex.ui.input` and `rex.ui.pick` questions in an anti-spoofing modal (or waiting toolbar chip) controlled per host by **Allow script prompts** in Settings -> Remote Hosts.
+- **Remote control and script prompts.** Remote control is off by default for every host. When enabled, clients on that host can change the view and mute tabs. Hosts that already have Remote control on can now open web links. On Linux, BSD, and macOS, `rex open URL` opens HTTP and HTTPS links in the default browser. See [Remote control](docs/shortcuts.md#remote-control) for the supported actions and limits. On API 17+ hosts, Lua scripts and actions can ask `rex.ui.input` and `rex.ui.pick` questions in an anti-spoofing modal (or waiting toolbar chip) controlled per host by **Allow script prompts** in Settings -> Remote Hosts.
 - **Settings and maintenance.** Server facts, duration, confirmed **Stop
   server…** and a local **Pair device…** QR dialog that sends no server request;
   Interface, Terminal, Shortcuts, Integrations, Notifications, Remote Hosts,
@@ -184,9 +188,10 @@ patches are in [Building and development](docs/building.md). The code layout,
 conventions and platform boundary rules are in [AGENTS.md](AGENTS.md). Release
 signing and verification are in [Publishing a binary release](docs/releases.md).
 
-The Rune toolkit is pinned to `bf546c9688c9d2cdcdb2663c3b6bb258b8419bbe`.
+The Rune toolkit is pinned to `8a40d595204b5cdf53dff8306b263856ecee5237`.
 The [vendoring notes](vendor/rune/README.md) cover the presentation override,
-system appearance, GSettings bus handling and native titlebar drag threshold.
+system appearance, GSettings bus handling, native titlebar drag threshold and
+the IME purpose read-back used by tests.
 
 ## Documentation
 
