@@ -6,6 +6,10 @@ use crate::color::Color;
 use crate::el::{El, InputKeyFn, Outline, PressFn, RoleTag, SetValueFn, StepFn, StepLimitFn, Tx};
 use crate::states::downcast;
 
+/// Per-element pointer-press focus policy (overrides [`crate::Cx::keyboard_focus_only`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PressFocus { Default, KeyboardOnly, OnPress }
+
 #[derive(Clone)]
 pub(crate) struct FocusSpec {
     pub physical: Option<crate::input::physical_input::Handler>,
@@ -17,8 +21,8 @@ pub(crate) struct FocusSpec {
     /// `El::disabled(true)`: hard-disabled for focus regardless of builder order (unlike
     /// `El::aria_disabled`, which leaves focusability untouched).
     pub disabled: bool,
-    /// [`crate::El::keyboard_focus_only`]: Tab, modals and assistive tech can focus it, not pointer clicks.
-    pub keyboard_only: bool,
+    /// [`crate::El::keyboard_focus_only`] / [`crate::El::focus_on_press`].
+    pub press_focus: PressFocus,
     /// [`crate::El::autofocus`].
     pub autofocus: bool,
     pub order: i32,
@@ -87,7 +91,7 @@ impl crate::cold::Empty for FocusSpec {
         enabled: false,
         opt_out: false,
         disabled: false,
-        keyboard_only: false,
+        press_focus: PressFocus::Default,
         autofocus: false,
         order: 0,
         group: false,
@@ -129,6 +133,7 @@ pub(crate) struct ModalSpec {
     pub outside: bool,
     pub wheel_outside: bool,
     pub secondary_repost: Option<bool>,
+    pub scope: Option<String>,
 }
 
 impl El {
@@ -227,7 +232,14 @@ impl El {
     ///     .on_press(|s: &mut App| s.runs += 1);
     /// ```
     pub fn keyboard_focus_only(mut self) -> Self {
-        self.cold_mut().focus.keyboard_only = true;
+        self.cold_mut().focus.press_focus = PressFocus::KeyboardOnly;
+        self
+    }
+    /// Take pointer-press focus even under [`Cx::keyboard_focus_only`](crate::Cx::keyboard_focus_only)
+    /// (or overriding an earlier [`El::keyboard_focus_only`]). Has no effect on an unfocusable
+    /// element or in a window without `Cx::keyboard_focus_only`.
+    pub fn focus_on_press(mut self) -> Self {
+        self.cold_mut().focus.press_focus = PressFocus::OnPress;
         self
     }
     /// Positive overrides precede document order (0); negative values skip Tab only.
@@ -667,32 +679,52 @@ impl El {
     /// `has_popup`, and `controls` states, and inert to assistive actions—while pointer and
     /// keyboard input stay blocked outside the modal.
     pub fn modal<S: 'static>(mut self, click_outside: bool, dismiss: impl Fn(&mut S) + 'static) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None,
+        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None, scope: None,
             dismiss: Some(Rc::new(move |s, _| dismiss(downcast::<S>(s)))) });
         self
     }
     /// [`El::modal`] whose dismissal gets the change's [`Tx`]: a dialog that closes at once
     /// (`tx.instant()`), say.
     pub fn modal_tx<S: 'static>(mut self, click_outside: bool, dismiss: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None,
+        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None, scope: None,
             dismiss: Some(Rc::new(move |s, tx| dismiss(downcast::<S>(s), tx))) });
         self
     }
     /// Trap focus and make the background inert while mounted, with no Escape or outside-click
     /// dismissal (as HTML's `<dialog closedby="none">`): the modal's own controls close it.
     pub fn modal_trap(mut self) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: false, wheel_outside: false, secondary_repost: None, dismiss: None });
+        self.handlers.modal = Some(ModalSpec { outside: false, wheel_outside: false, secondary_repost: None, scope: None, dismiss: None });
         self
     }
     /// Escape closes this open surface, wherever focus is, as a web popover's light dismiss:
     /// `f` runs for an unmodified Escape, once per press, that the focused element's own key
     /// handlers (`on_key_preview`, `on_key`, `on_input_key`) passed on, before a focused field's
-    /// blur or a modal's dismissal, unless an input method is composing. The topmost such surface
-    /// hears it; one behind an open modal doesn't (the modal's Escape comes first), one inside it
-    /// does. Focus inside goes back to the trigger ([`El::focus_return`]).
-    /// rune-kit's `Popover` gives its content one from its close callback.
+    /// blur, a modal's dismissal or the window's `on_key`, unless an input method is composing.
+    /// The topmost such surface hears it; one behind an open modal doesn't (the modal's Escape
+    /// comes first), one inside it does. Focus inside goes back to the trigger
+    /// ([`El::focus_return`]). rune-kit's `Popover` gives its content one from its close callback.
     pub fn on_escape<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.handlers.on_escape = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
+        self
+    }
+    /// Keyboard layer for an open popup while another element keeps focus.
+    ///
+    /// At most one key layer is active: the last mounted, non-exiting, input-reachable element in
+    /// tree order (layers inside an [`El::inert`] subtree or behind an active modal are inactive).
+    /// When focus is outside the active layer, key-down events route to `f` first (before
+    /// [`El::on_key_preview`], [`El::on_key`], text editing, button Space/Return, Tab and scroll):
+    /// returning `true` consumes the key, while `false` falls through to normal focused routing.
+    /// When focus is inside the layer, normal focused routing runs inside the layer with `f` at
+    /// the layer boundary. Does not make this element focusable or a Tab stop.
+    pub fn key_layer<S: 'static>(mut self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
+        self.handlers.key_layer = Some(Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)));
+        self
+    }
+    /// Key-up counterpart to [`El::key_layer`]: receives key releases first when focus is outside
+    /// the active key layer, or at the layer boundary after handlers inside the layer when focus
+    /// is inside it. Returning `true` consumes the release; `false` falls through.
+    pub fn key_layer_up<S: 'static>(mut self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
+        self.handlers.key_layer_up = Some(Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)));
         self
     }
     pub fn modal_click_outside(mut self, enabled: bool) -> Self {
@@ -748,6 +780,19 @@ impl El {
     pub fn modal_secondary_repost(mut self, repost: bool) -> Self {
         if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal {
             m.secondary_repost = Some(repost);
+        }
+        self
+    }
+    /// Scope this modal's isolation to the container keyed `host` (nearest enclosing ancestor of
+    /// the modal or its anchor first, then any live match). Only content inside `host` outside
+    /// this modal becomes inert (pointer, hover, keyboard, `key_layer`, and accessibility);
+    /// controls outside `host` stay live, while Tab traps inside the modal once focus is in it.
+    /// An enclosing whole-window modal still takes precedence. Empty or unresolved `host` falls
+    /// back to whole-window isolation. Ignored on non-modals.
+    pub fn modal_scope(mut self, host: impl Into<String>) -> Self {
+        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal {
+            let key = host.into();
+            m.scope = (!key.is_empty()).then_some(key);
         }
         self
     }

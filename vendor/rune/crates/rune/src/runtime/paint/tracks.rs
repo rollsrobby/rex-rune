@@ -76,24 +76,6 @@ pub(in crate::runtime) fn press_tint(c: Color, to: Option<Color>, pressed: f32) 
     }
 }
 
-/// Premultiplied linear interpolation between `a` and `b`, matching CSS transitions so
-/// `Color::TRANSPARENT` fades cleanly without dark fringing.
-fn lerp_premul(a: Color, b: Color, t: f32) -> Color {
-    if t <= 0.0 { return a; }
-    if t >= 1.0 { return b; }
-    let pa = a.premul(1.0);
-    let pb = b.premul(1.0);
-    let r = pa[0] + (pb[0] - pa[0]) * t;
-    let g = pa[1] + (pb[1] - pa[1]) * t;
-    let bl = pa[2] + (pb[2] - pa[2]) * t;
-    let al = pa[3] + (pb[3] - pa[3]) * t;
-    if al <= 1e-6 {
-        Color::TRANSPARENT
-    } else {
-        Color { r: r / al, g: g / al, b: bl / al, a: al }
-    }
-}
-
 /// Resolves a rest fill or border colour through optional declarative hover and press
 /// replacements (hover first, then press so press wins). Returns `(color, replacement_weight)`
 /// where `replacement_weight` is in `0.0..=1.0` for suppressing active fill gradients.
@@ -108,11 +90,11 @@ pub(in crate::runtime) fn replace_color(
     let mut c = rest;
     let mut w = 0.0f32;
     if let Some(h) = hover && hov_v > 0.0 {
-        c = lerp_premul(c, h, hov_v);
+        c = c.mix_premul(h, hov_v);
         w = hov_v;
     }
     if let Some(p) = press && prs_v > 0.0 {
-        c = lerp_premul(c, p, prs_v);
+        c = c.mix_premul(p, prs_v);
         w = w + (1.0 - w) * prs_v;
     }
     (c, w)
@@ -274,6 +256,23 @@ pub(in crate::runtime) fn commit_cold_paint(
     if let Some(ol) = vis.outline {
         let was = prev_vis(old_nodes, vis, old).and_then(|o| o.outline.map(|w| w.color));
         commit_paint(scene, id, P_OUTLINE, was, ol.color, spring_c, instant);
+    }
+    let was_b = prev_vis(old_nodes, vis, old).map(|o| o.brightness);
+    let to_b = vis.brightness;
+    if was_b != Some(to_b) || (instant && scene.store().has(id, P_BRIGHTNESS)) {
+        let anim = vis.brightness_motion.as_deref().copied().unwrap_or(spring_c.into());
+        let quiet = instant || matches!(anim.curve, rune_motion::Curve::Instant);
+        let tracked = scene.store().has(id, P_BRIGHTNESS);
+        if tracked || (was_b.is_some() && !quiet) {
+            if !tracked {
+                scene.set(id, P_BRIGHTNESS, was_b.unwrap_or(1.0));
+            }
+            if quiet {
+                scene.set(id, P_BRIGHTNESS, to_b);
+            } else if scene.store().target(id, P_BRIGHTNESS) != Some(to_b) {
+                scene.animate(id, P_BRIGHTNESS, to_b, anim);
+            }
+        }
     }
 }
 

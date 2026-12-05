@@ -198,7 +198,7 @@ impl RuntimeCore {
     /// Node `i` takes part in the text selection: `allowed`, or only behind an open menu (as
     /// `selection_live`), so a selection across a group's texts is drawn, read and copied whole.
     pub(crate) fn selection_allowed(&self, i: usize) -> bool {
-        self.allowed(i) || (!self.tree.nodes[i].inert && self.active_modal().is_some_and(|m| self.is_menu_modal(m)))
+        self.allowed(i) || (!self.tree.nodes[i].inert && self.blocked_only_by_menu_modal(i))
     }
 
     pub(crate) fn virtual_list_allowed(&self, list_path: &str) -> bool {
@@ -318,7 +318,7 @@ impl RuntimeCore {
                 continue;
             }
             for (ti, t) in v.selection.pins.texts().iter().enumerate() {
-                if t.path == path && v.index_of(&t.row_key).is_some_and(|r| !v.range.contains(&r)) {
+                if t.path == path && v.index_of(&t.row_key).is_some_and(|r| !v.is_mounted(r)) {
                     return Some(EndRef::Offscreen(vi, ti));
                 }
             }
@@ -332,7 +332,7 @@ impl RuntimeCore {
                 continue;
             }
             let row_idx = v.index_of(&end.row_key)?;
-            if v.range.contains(&row_idx) {
+            if v.is_mounted(row_idx) {
                 let full = end.full_path();
                 return self.selection_live(&full).filter(|&i| self.is_selectable(i)).map(EndRef::Mounted);
             }
@@ -376,6 +376,7 @@ impl RuntimeCore {
             self.edit.selectable.mounted_between.clear();
             for v in self.commit.virtuals.values_mut() {
                 v.selection.pins.sync(PinsEvent::Clear);
+                v.retain_row_reads();
             }
             return;
         };
@@ -395,6 +396,7 @@ impl RuntimeCore {
             let anchor = a_end.as_ref().filter(|a| &a.list_path == list_path).map(|a| a.row_key.as_str());
             let focus = f_end.as_ref().filter(|f| &f.list_path == list_path).map(|f| f.row_key.as_str());
             v.selection.pins.sync(PinsEvent::Select { anchor, focus });
+            v.retain_row_reads();
         }
     }
 
@@ -670,3 +672,7 @@ impl RuntimeCore {
         self.select_step(phase::Event::Select(sel));
     }
 }
+
+#[cfg(test)]
+#[path = "dependency_tests.rs"]
+mod dependency_tests;

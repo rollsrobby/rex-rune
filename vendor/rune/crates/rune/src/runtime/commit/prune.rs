@@ -26,8 +26,8 @@ impl RuntimeCore {
     pub(in crate::runtime) fn refresh_node_flags(&mut self) -> bool {
         let (mut dissolve, mut cache, mut pix, mut drawn_ly, mut mount, mut key_up, mut any_press, mut link_hover, mut pointer_lock, mut sticky, mut raise, mut any_loop) =
             (false, false, false, false, false, false, false, false, false, false, false, false);
-        let (mut ordered, mut above, mut link_help, mut icon_help, mut hover_alone, mut hover_share, mut hover_change, mut group_motion, mut hover_or_press, mut live_pixels) =
-            (false, false, false, false, false, false, false, false, false, false);
+        let (mut ordered, mut above, mut link_help, mut icon_help, mut hover_alone, mut hover_share, mut hover_change, mut group_motion, mut hover_or_press, mut live_pixels, mut disabled) =
+            (false, false, false, false, false, false, false, false, false, false, false);
         let mut fade_stops: Option<[f32; 2]> = None;
         for n in &self.tree.nodes {
             dissolve |= n.vis_flags.blend() == crate::render::Blend::PlusLighter;
@@ -37,11 +37,13 @@ impl RuntimeCore {
                 sticky |= c.sticky.as_ref().is_some_and(|s| s.edge.is_some());
                 above |= c.above.is_some();
                 any_loop |= c.looping.is_some();
+                disabled |= c.a11y.disabled;
             }
             let mut press_hand = false;
             if let Some(h) = n.handlers.get() {
                 drawn_ly |= h.on_drawn_layout.is_some() || h.on_visible.is_some() || h.drawn_rect.is_some();
                 mount |= h.on_mount.is_some();
+                key_up |= h.key_layer_up.is_some();
                 any_press |= h.on_any_press.is_some();
                 pointer_lock |= h.pointer_lock.is_some();
                 hover_change |= h.on_hover_change.is_some();
@@ -55,8 +57,8 @@ impl RuntimeCore {
                 hover_share |= vc.hover_share.is_some();
                 vc_group_motion = vc.group_motion.is_some();
                 group_motion |= vc_group_motion;
-                vc_hover_paint = vc.hover_fill.is_some() || vc.hover_border.is_some();
-                vc_press_paint = vc.press_color.is_some() || vc.press_fill.is_some() || vc.press_border.is_some();
+                vc_hover_paint = vc.hover_fill.is_some() || vc.hover_border.is_some() || vc.hover_brightness.is_some();
+                vc_press_paint = vc.press_color.is_some() || vc.press_fill.is_some() || vc.press_border.is_some() || vc.press_brightness.is_some();
                 live_pixels |= vc.pixels.is_some();
             }
             hover_or_press |= n.vis.hover().a > 0.0 || vc_hover_paint || n.vis_flags.hover_group() || n.vis.press().a > 0.0 || vc_press_paint || press_hand || vc_group_motion;
@@ -94,6 +96,7 @@ impl RuntimeCore {
         self.tree.has_group_motion = group_motion;
         self.tree.has_hover_or_press_visuals = hover_or_press;
         self.tree.has_live_pixels = live_pixels;
+        self.tree.has_disabled = disabled;
         self.tree.has_sticky = self.holding() || sticky;
         self.tree.has_raise = raise;
         self.tree.has_paint_order = ordered;
@@ -106,7 +109,8 @@ impl RuntimeCore {
         let any_loop = self.refresh_node_flags();
         self.paint.prune_caches(self.tree.has_cache, &self.scene, &mut self.text.atlas.resident_caches);
         self.paint.prune_static_scales(&self.scene);
-        self.motion.prune_detached(&self.scene, &self.tree.node_index, REVEALS_KEPT);
+        let tracing = self.tracing();
+        self.motion.prune_detached(&self.scene, &self.tree.node_index, REVEALS_KEPT, tracing);
         if !self.scroll.scrolls.is_empty() {
             self.scroll.scrolls.retain(|id, _| self.scene.contains(*id));
         }

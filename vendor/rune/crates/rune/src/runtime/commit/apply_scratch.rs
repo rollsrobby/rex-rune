@@ -19,9 +19,17 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) parent_dh: Vec<f32>,
     /// Per node: held at its landing width this commit (`El::hold_landing_width`).
     pub(in crate::runtime) held: Vec<bool>,
+    /// Per parent node: unkeyed direct child counts in the previous and current commits.
+    pub(in crate::runtime) old_unkeyed: Vec<u32>,
+    pub(in crate::runtime) new_unkeyed: Vec<u32>,
+    /// Per node: reused unkeyed `Position::Absolute` sibling whose frame must snap this commit.
+    pub(in crate::runtime) unkeyed_snap: Vec<bool>,
     pub(in crate::runtime) old_ids: Vec<NodeId>,
     pub(in crate::runtime) moved_spans: Vec<(usize, usize)>,
     pub(in crate::runtime) remap: Vec<Option<usize>>,
+    /// `TextSystem::layout_id` of each old single-layout text released by `release_kept_layouts`,
+    /// indexed by old node index, so `apply` can check whether a rebuilt text kept the same layout.
+    pub(in crate::runtime) released_layouts: Vec<Option<(NodeId, crate::text::LayoutId)>>,
     /// What `unseen_before_and_after` works in.
     pub(in crate::runtime) unseen: crate::runtime::motion::unseen_presence::UnseenScratch,
 }
@@ -44,9 +52,13 @@ impl ApplyScratch {
         shrink_clear(&mut self.rides_y, 64);
         shrink_clear(&mut self.parent_dh, 64);
         shrink_clear(&mut self.held, 64);
+        shrink_clear(&mut self.old_unkeyed, 64);
+        shrink_clear(&mut self.new_unkeyed, 64);
+        shrink_clear(&mut self.unkeyed_snap, 64);
         shrink_clear(&mut self.old_ids, 64);
         shrink_clear(&mut self.moved_spans, 64);
         shrink_clear(&mut self.remap, 64);
+        shrink_clear(&mut self.released_layouts, 64);
         self.unseen.rest();
     }
 }

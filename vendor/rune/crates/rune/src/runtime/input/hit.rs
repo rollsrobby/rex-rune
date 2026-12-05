@@ -362,20 +362,40 @@ impl RuntimeCore {
         inputs.next().is_none().then_some(first)
     }
 
-    /// The topmost live, allowed element in `hits` under (x, y), in paint order.
+    /// The topmost live, allowed element in `hits` under (x, y), in paint order, excluding points
+    /// occluded by an active modal's isolation backdrop.
     #[inline]
     pub(in crate::runtime) fn top_hit(&self, x: f32, y: f32) -> Option<usize> {
+        if self.modal_blocking_point(x, y).is_some() { return None; }
         self.top_hit_where(x, y, |_| true)
+    }
+
+    /// Whether a `Ctrl` + primary press at view point `(x, y)` stays a primary press on macOS
+    /// ([`crate::El::control_click_presses`]): true when the topmost live, allowed hit target at
+    /// `(x, y)` or an ancestor up to an enclosing modal opted in.
+    pub(crate) fn control_click_presses_at(&self, x: f32, y: f32) -> bool {
+        let (x, y) = self.locked_point(x, y);
+        let Some(mut index) = self.top_hit(x, y) else { return false };
+        loop {
+            let n = &self.tree.nodes[index];
+            if self.subtree_exiting(index) || !self.allowed(index) { return false; }
+            if n.handlers.control_click_presses { return true; }
+            if n.handlers.modal.is_some() { return false; }
+            let Some(p) = n.parent else { return false };
+            index = p;
+        }
     }
 
     /// [`Self::top_hit`] for hover: a layer that hover passes through (`El::hover_passes_below`)
     /// doesn't count, so what lies under it hovers as with no layer there.
     #[inline]
     pub(in crate::runtime) fn top_hover_hit(&self, x: f32, y: f32) -> Option<usize> {
+        if self.modal_blocking_point(x, y).is_some() { return None; }
         self.top_hit_where(x, y, |i| !self.tree.nodes[i].focus.hover_below)
     }
 
-    /// [`Self::top_hit`] taking only elements `accept` allows.
+    /// [`Self::top_hit`] taking only elements `accept` allows (without checking modal backdrop
+    /// occlusion; used internally by modal point queries).
     #[inline]
     fn top_hit_where(&self, x: f32, y: f32, accept: impl Fn(usize) -> bool) -> Option<usize> {
         self.hit.find_hit(|id, r| {
@@ -385,23 +405,77 @@ impl RuntimeCore {
         })
     }
 
-    /// Whether `(x, y)` lies inside active modal `i` or its live modal scope: either a live,
-    /// allowed hit target contains `(x, y)`, or `(x, y)` falls inside the geometry of a live,
-    /// authored-visible modal member (covering frame 0 of a default opacity entrance fade when
-    /// `register_node_hits` has not yet registered the modal's hits).
-    pub(in crate::runtime) fn point_in_modal(&self, i: usize, x: f32, y: f32) -> bool {
-        if self.top_hit(x, y).is_some_and(|t| self.allowed(t)) {
+    /// Whether `(x, y)` lies inside modal layer `layer`'s own live surface (either a live hit
+    /// target in `layer.own`, or the geometry of a live, authored-opaque member covering frame 0
+    /// of a default opacity entrance fade).
+    fn point_in_modal_layer(&self, layer: &crate::runtime::focus::ActiveModal, x: f32, y: f32) -> bool {
+        let in_own = |j: usize| layer.own.get(j).copied().unwrap_or(false) && self.allowed(j);
+        if self.top_hit_where(x, y, in_own).is_some() {
             return true;
         }
         (0..self.tree.nodes.len()).any(|j| {
-            self.allowed(j)
+            in_own(j)
                 && !self.subtree_exiting(j)
-                && (j == i || self.tree.nodes[j].above.is_some()
+                && (j == layer.index || self.tree.nodes[j].above.is_some()
                     || self.tree.nodes[j].handlers.get().is_some_and(crate::el::Handlers::takes_hit)
                     || self.tree.nodes[j].focus.get().is_some_and(|f| f.enabled))
                 && self.authored_opaque(j)
                 && self.node_contains(j, x, y)
         })
+    }
+
+    /// Whether `(x, y)` falls inside `layer`'s isolated host container (or an overflowing child or
+    /// popover belonging to that host outside the modal).
+    fn point_in_host(&self, layer: &crate::runtime::focus::ActiveModal, x: f32, y: f32) -> bool {
+        let Some(host_nodes) = &layer.host_nodes else { return true; };
+        let Some(h) = layer.host else { return true; };
+        if self.authored_opaque(h) && self.node_contains(h, x, y) {
+            return true;
+        }
+        (0..self.tree.nodes.len()).any(|j| {
+            host_nodes.get(j).copied().unwrap_or(false)
+                && !self.subtree_exiting(j)
+                && self.authored_opaque(j)
+                && self.node_contains(j, x, y)
+        })
+    }
+
+    /// The innermost active modal whose isolation blocks `(x, y)`, if any: outside a whole-window
+    /// modal, or inside a host-scoped modal's host container outside that modal's own surface.
+    pub(in crate::runtime) fn modal_blocking_point(&self, x: f32, y: f32) -> Option<usize> {
+        let scope = self.kbd.modal_scope.as_ref()?;
+        let top_allowed = self.top_hit_where(x, y, |_| true);
+        for layer in scope.layers.iter().rev() {
+            if self.point_in_modal_layer(layer, x, y) {
+                return None;
+            }
+            let Some(host) = layer.host else {
+                return Some(layer.index);
+            };
+            // A live element painted above `host` (neither inside `host` nor an ancestor behind
+            // `host`, e.g. a global overlay overlapping the pane) is not blocked by `host`'s modal.
+            if let Some(t) = top_allowed
+                && !layer.host_nodes.as_ref().is_some_and(|hn| hn.get(t).copied().unwrap_or(false))
+                && !self.node_holds(t, host)
+            {
+                continue;
+            }
+            if self.point_in_host(layer, x, y) {
+                return Some(layer.index);
+            }
+        }
+        None
+    }
+
+    /// Innermost active modal layer whose own surface contains `(x, y)`, if any.
+    pub(in crate::runtime) fn modal_at_point(&self, x: f32, y: f32) -> Option<usize> {
+        let scope = self.kbd.modal_scope.as_ref()?;
+        scope.layers.iter().rev().find(|l| self.point_in_modal_layer(l, x, y)).map(|l| l.index)
+    }
+
+    /// Whether `(x, y)` lies inside any active modal's own live surface.
+    pub(in crate::runtime) fn point_in_any_modal(&self, x: f32, y: f32) -> bool {
+        self.modal_at_point(x, y).is_some()
     }
 
     /// Whether `(x, y)` falls inside a live, allowed, authored-opaque anchored overlay painted
@@ -432,6 +506,16 @@ impl RuntimeCore {
         std::iter::successors(Some(target), |&p| self.tree.nodes[p].parent).any(|p| p == i)
     }
 
+    /// Whether node `i` is a direct [`El::line_widget`] child of a text field: presses in the
+    /// widget gap belong to the widget (or its interactive descendants), never falling through to
+    /// the enclosing text field's caret.
+    #[inline]
+    fn is_line_widget_child(&self, i: usize) -> bool {
+        self.tree.nodes[i].parent.is_some_and(|p| {
+            self.tree.nodes[p].text.as_ref().is_some_and(|t| !t.cold.line_widgets.is_empty())
+        })
+    }
+
     /// Whether node `i` is a live, allowed primary input target (selectable text included).
     fn is_primary_target(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
@@ -439,11 +523,13 @@ impl RuntimeCore {
         !self.subtree_exiting(i) && self.allowed(i) && (n.has_primary_handler() || n.input.is_some() || n.role == "textbox"
             || (n.role == "button" && n.vis_flags.hit()) || n.window_drag != crate::el::WindowDrag::None || n.focus.enabled || n.handlers.modal.is_some()
             || self.is_selectable(i)
+            || self.is_line_widget_child(i)
             || (n.text.as_ref().is_some_and(|t| !t.cold.links.is_empty()) && !self.node_disabled(i)))
     }
 
     /// The topmost element under (x, y) that takes primary input, selectable text included.
     pub(in crate::runtime) fn top_target(&self, x: f32, y: f32) -> Option<usize> {
+        if self.modal_blocking_point(x, y).is_some() { return None; }
         self.hit.find_hit(|id, r| {
             if !self.hit_contains(id, r, x, y) { return None; }
             let i = *self.tree.node_index.get(&id)?;
@@ -453,27 +539,74 @@ impl RuntimeCore {
 
     /// The element under (x, y) that chooses the pointer's cursor: the topmost live, allowed hit
     /// target painted above any primary target that sets a cursor (itself or on an ancestor not
-    /// also enclosing the primary target), else the topmost primary target.
+    /// also enclosing the primary target), else the topmost primary target—or a live, visible
+    /// disabled control painted above it when [`Cx::disabled_cursor`] applies or the control sets
+    /// an explicit [`El::cursor`].
     pub(in crate::runtime) fn cursor_target(&self, x: f32, y: f32) -> Option<usize> {
+        if self.modal_blocking_point(x, y).is_some() { return None; }
         let primary = self.top_target(x, y);
         let shared_ancestor = |a: usize| primary.is_some_and(|p| self.node_holds(a, p));
+        let mut hit_target = primary;
         for &(id, r) in self.hit.hits().iter().rev() {
             if !self.hit_contains(id, r, x, y) { continue; }
             let Some(&i) = self.tree.node_index.get(&id) else { continue };
             if self.subtree_exiting(i) || !self.allowed(i) { continue; }
-            if Some(i) == primary { return primary; }
+            if Some(i) == primary {
+                hit_target = primary;
+                break;
+            }
             if std::iter::successors(Some(i), |&k| self.tree.nodes[k].parent)
                 .take_while(|&k| !shared_ancestor(k))
-                .any(|k| {
-                    self.tree.nodes[k].handlers.cursor.is_some()
-                        && !(self.tree.nodes[k].text.as_ref().is_some_and(|t| t.flags.has(crate::el::TextFlags::SELECTABLE_CURSOR))
-                            && !self.is_selectable(k))
-                })
+                .any(|k| self.explicit_cursor(k).is_some())
             {
+                hit_target = Some(i);
+                break;
+            }
+        }
+        if !self.tree.has_disabled
+            || !self.tree.built
+            || self.paint.drawn.len() != self.tree.nodes.len()
+            || self.paint.inh_scratch.len() != self.tree.nodes.len()
+        {
+            return hit_target;
+        }
+        let order = self.paint.layer_paint_order();
+        let count = if order.is_empty() { self.tree.nodes.len() } else { order.len() };
+        for k in (0..count).rev() {
+            let i = if order.is_empty() { k } else { order[k] };
+            if Some(i) == hit_target { break; }
+            if self.subtree_exiting(i) || !self.allowed(i) || !self.is_disabled_control(i) {
+                continue;
+            }
+            let wants_default = self.commit.defaults.disabled_cursor.is_some()
+                && !self.disabled_cursor_suppressed(i);
+            if !wants_default && self.disabled_control_explicit_cursor(i).is_none() {
+                continue;
+            }
+            if self.disabled_node_visible_at(i, x, y) {
                 return Some(i);
             }
         }
-        primary
+        hit_target
+    }
+
+    /// Whether node `i` is drawn, visible (or hover-group-revealed at `(x, y)`), and contains
+    /// window point `(x, y)` after ancestor clips and turned layers.
+    fn disabled_node_visible_at(&self, i: usize, x: f32, y: f32) -> bool {
+        let Some(h) = self.paint.inh_scratch.get(i) else { return false };
+        if h.anchor_hidden() {
+            return false;
+        }
+        if h.opacity <= 0.001 {
+            if h.hit_opacity <= 0.001 {
+                return false;
+            }
+            let c = self.paint.inh_cold_of(h);
+            if c.group_hidden && !contains(c.group_rect, x, y) {
+                return false;
+            }
+        }
+        self.node_contains(i, x, y)
     }
 
     /// The element a press, hover or drag at (x, y) goes to. Selectable text passes them to the
@@ -525,7 +658,9 @@ impl RuntimeCore {
     /// A focusable scroll region, which a press on plain content inside it focuses, as a web
     /// page focuses a `tabIndex` scroller.
     pub(in crate::runtime) fn focuses_on_click(&self, i: usize) -> bool {
-        self.tree.nodes[i].scroll.is_some() && self.tree.nodes[i].focus.enabled && !self.tree.nodes[i].focus.keyboard_only
+        self.tree.nodes[i].scroll.is_some()
+            && self.tree.nodes[i].focus.enabled
+            && self.allows_press_focus(&self.tree.nodes[i])
     }
 
     /// The focusable scroll region a press at (x, y) lands in beneath `layer`
@@ -569,6 +704,7 @@ impl RuntimeCore {
         if (n.vis_flags.hit() || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit) || n.input.is_some() || n.role == "textbox" || n.window_drag != crate::el::WindowDrag::None || n.focus.get().is_some_and(|f| f.enabled)
             || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some())
             || self.is_selectable(i)
+            || self.is_line_widget_child(i)
             || (n.text.as_ref().is_some_and(|t| !t.cold.links.is_empty()) && !self.is_text_hidden(i)))
             && !self.subtree_exiting(i)
             && self.allowed(i) && effective_opacity > 0.001 && visible
@@ -632,7 +768,7 @@ impl RuntimeCore {
             let c = if self.tree.nodes[i].parent.is_some() { pinh_clip } else { NO_CLIP };
             self.push_icon_help_hits(i, rect_pt, [c[0] / s, c[1] / s, c[2] / s, c[3] / s], hits_before);
         }
-        if self.tree.nodes[i].handlers.get().is_some_and(|h| h.drop.is_some()) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
+        if self.tree.nodes[i].handlers.get().is_some_and(|h| h.drop.is_some() || h.app_drop.is_some()) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
             let c = if self.tree.nodes[i].parent.is_some() { pinh_clip } else { NO_CLIP };
             let r = [rect_pt[0].max(c[0] / s), rect_pt[1].max(c[1] / s), rect_pt[2].min(c[2] / s), rect_pt[3].min(c[3] / s)];
             self.hit.push_drop_hit(self.tree.nodes[i].id, r, hits_before);

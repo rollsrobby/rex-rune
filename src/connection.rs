@@ -1249,11 +1249,35 @@ fn running_hosts() -> std::sync::MutexGuard<'static, Vec<usize>> {
     RUNNING_HOSTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// How to reach each running host worker thread, by the same address, so the app can end them
+/// all at exit without its workspace: a fast exit never drops it (`shut_down_hosts`).
+static HOST_COMMANDS: Mutex<Vec<(usize, flume::Sender<HostCommand>)>> = Mutex::new(Vec::new());
+
+fn host_commands() -> std::sync::MutexGuard<'static, Vec<(usize, flume::Sender<HostCommand>)>> {
+    HOST_COMMANDS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Lists one host worker thread for as long as it lives, runtime and tasks included.
 struct HostThread(usize);
 impl Drop for HostThread {
     fn drop(&mut self) {
+        host_commands().retain(|(host, _)| *host != self.0);
         running_hosts().retain(|host| *host != self.0);
+    }
+}
+
+/// Tells every running host worker thread to shut down, as dropping its [`HostConnection`]
+/// would. For the end of the process, where nothing is dropped: follow it with
+/// [`wait_for_hosts`].
+pub fn shut_down_hosts() {
+    shut_down_hosts_where(|_| true);
+}
+
+fn shut_down_hosts_where(chosen: impl Fn(usize) -> bool) {
+    for (host, commands) in host_commands().iter() {
+        if chosen(*host) {
+            let _ = commands.send(HostCommand::Shutdown);
+        }
     }
 }
 
@@ -1419,6 +1443,7 @@ impl HostConnection {
         let sender = commands.clone();
         let alive = HostThread(Arc::as_ptr(&model) as usize);
         running_hosts().push(alive.0);
+        host_commands().push((alive.0, commands.clone()));
         std::thread::Builder::new()
             .name("rex-host".into())
             .spawn(move || {
@@ -2821,8 +2846,10 @@ async fn run_host(
                             commands.recv_async().await
                         }
                     } => {
-                        let Ok(mut command) = command else { control.close().await?; return Ok(true); };
-                        if matches!(command, HostCommand::Shutdown) { control.close().await?; return Ok(true); }
+                        // Closing is best effort: the Shutdown is spent, so a server already
+                        // gone must not send the worker into a reconnect.
+                        let Ok(mut command) = command else { let _ = control.close().await; return Ok(true); };
+                        if matches!(command, HostCommand::Shutdown) { let _ = control.close().await; return Ok(true); }
                         if matches!(command, HostCommand::Reconnect) { return Ok(false); }
                         if let HostCommand::Prompts(enabled) = command {
                             prompts_enabled = enabled;
@@ -4034,19 +4061,11 @@ fn fail_copy_mode(
     });
 }
 
-fn sample_echo_facts<E>(
-    rtt: &Rtt,
-    frame: &mut Frame,
-    position: u64,
-    ack: u64,
-    screen: impl FnOnce() -> Result<ghostty_vt::screen::Screen, E>,
-) -> Result<(), E> {
+fn sample_echo_facts(rtt: &Rtt, frame: &mut Frame, position: u64, ack: u64) {
     if rtt.enabled() {
-        frame.alt_screen = screen()? == ghostty_vt::screen::Screen::Alternate;
         frame.output_position = position;
         frame.acked_input = ack;
     }
-    Ok(())
 }
 
 async fn run_data(
@@ -4311,7 +4330,7 @@ async fn run_data(
                             let mut frame = renderer.frame(terminal)?;
                             frame.viewport_active = terminal.is_viewport_active()?;
                             if frame.viewport_active { prompt_anchor = false; }
-                            sample_echo_facts(&rtt, &mut frame, stream.received, output_ack, || terminal.active_screen())?;
+                            sample_echo_facts(&rtt, &mut frame, stream.received, output_ack);
                             frame.prompt_anchor = prompt_anchor;
                             frame.selection_revision = selection_revision;
                             frame.copy = match copy_mode.view(terminal) {

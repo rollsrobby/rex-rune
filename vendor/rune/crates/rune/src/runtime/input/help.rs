@@ -151,8 +151,8 @@ impl capture::PointerState {
 
 impl RuntimeCore {
     /// The look tooltips draw in now: the view's, or the system's for this window.
-    fn help_look(&self) -> super::HelpLook {
-        self.commit.defaults.help.unwrap_or_else(|| super::HelpLook::system(self.backdrop_dark().unwrap_or(self.env.system_dark)))
+    pub(crate) fn help_look(&self) -> super::HelpLook {
+        self.commit.defaults.help.unwrap_or_else(|| super::HelpLook::system(self.surface_dark()))
     }
 
     /// The host shows the system's own tooltips for [`Runtime::help_regions`], so Rune draws none.
@@ -402,8 +402,8 @@ impl RuntimeCore {
                 };
                 let box_rect = anchor.unwrap_or(e);
                 if box_rect[2] <= box_rect[0] && box_rect[3] <= box_rect[1] {
-                    let path = self.tree.nodes[i].path.clone();
-                    if self.paint.unresolved_anchor_warnings.insert((path.clone(), "<tooltip>".to_owned())) {
+                    let path = &self.tree.nodes[i].path;
+                    if self.paint.note_unresolved_anchor(path, "<tooltip>") {
                         eprintln!("rune: tooltip on {path:?} skipped because its anchor rect is empty (never drawn at origin)");
                     }
                 } else {
@@ -674,7 +674,7 @@ impl RuntimeCore {
                     radii: [0.0; 4],
                     fill: [0.0, 0.0, 0.0, premul(ink, alpha, srgb)[3]],
                     border: [0.0; 4],
-                    params: [image.page as f32, KIND_IMAGE, image.premultiplied as u8 as f32, 1.0],
+                    params: [image.page as f32, KIND_IMAGE, crate::runtime::paint::helpers::placed_image_flags(&image) as f32, 1.0],
                     uv: image.rect.map(|v| v as f32),
                     clip: NO_CLIP,
                     fade: crate::render::pack_fade([0.0; 4], NO_CLIP, NO_CLIP),

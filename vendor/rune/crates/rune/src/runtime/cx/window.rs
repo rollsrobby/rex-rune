@@ -2,6 +2,31 @@
 use super::*;
 
 impl<S> Cx<S> {
+    /// The key of the window this view is building for: the key passed to
+    /// [`SharedWindowSpec::new`](crate::SharedWindowSpec::new) or
+    /// [`WindowSpec::new`](crate::WindowSpec::new), `"main"` for [`App::run`](crate::App::run)
+    /// (matching [`WindowHandle::key`](crate::WindowHandle::key) and
+    /// [`FrameEncoded::window`](crate::FrameEncoded::window)), or the `canvas_id` of a shared
+    /// [`WebIsland`](crate::WebIsland).
+    ///
+    /// Returns `None` for native overlays, staged playground subviews, and standalone headless
+    /// [`Runtime`](crate::Runtime)s unless set with
+    /// [`Runtime::set_window_key`](crate::Runtime::set_window_key). Handlers and window hooks
+    /// (`on_key`, `on_close_request`, `poll`, etc.) read the same key from
+    /// [`Tx::window_key`](crate::Tx::window_key).
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     el().key(cx.window_key().unwrap_or("unbound")).w(100.0).h(20.0)
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// rt.set_window_key(Some("panel-2"));
+    /// rt.frame(0.0);
+    /// assert!(rt.find("panel-2").is_some());
+    /// ```
+    #[inline(always)]
+    pub fn window_key(&self) -> Option<&str> { self.core.window_key() }
     /// The window's content size in view points `(width, height)` that this commit lays out into
     /// (the headless viewport in headless runs, the stage size in an open playground, or the
     /// browser layout viewport in `App::web_document`, divided by [`Self::zoom`]).
@@ -202,6 +227,12 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn is_full_screen(&self) -> bool { self.core.is_full_screen() }
+    /// Whether this window currently requests keeping the display awake
+    /// ([`App::keep_awake`](crate::App::keep_awake),
+    /// [`Tx::set_keep_awake`](crate::Tx::set_keep_awake),
+    /// [`WindowHandle::set_keep_awake`](crate::WindowHandle::set_keep_awake)).
+    #[inline(always)]
+    pub fn keep_awake(&self) -> bool { self.core.keep_awake() }
     /// The whole-window system backdrop material currently active behind this window or overlay,
     /// as confirmed by the operating system.
     ///
@@ -312,11 +343,13 @@ impl<S> Cx<S> {
     #[inline(always)]
     pub fn titlebar_height(&mut self, points: f32) { self.core.titlebar_height(points); }
     /// The titlebar the app draws (`App::titlebar`), in place of the app's while the view keeps
-    /// setting it: its height and, on macOS, where the traffic lights sit
-    /// (`Titlebar::traffic_lights`), for a switch between layouts whose titlebars differ. The
-    /// window moves the traffic lights and resizes the Windows caption buttons to it, and
-    /// [`Self::chrome_insets`] and [`Self::titlebar_inset`] report the new controls from the
-    /// next frame on. A window without `App::titlebar` keeps its native frame.
+    /// setting it: its height, caption controls visibility (`Titlebar::controls`), and, on macOS,
+    /// where the traffic lights sit (`Titlebar::traffic_lights`), for a switch between layouts
+    /// whose titlebars differ. The window moves the traffic lights and resizes the caption buttons
+    /// to it, and [`Self::chrome_insets`] and [`Self::titlebar_inset`] report the new controls
+    /// from the next frame on. A window without `App::titlebar` keeps its native frame. On Linux,
+    /// decorations are chosen when the window is created, so `set_titlebar` does not move an open
+    /// window between native and Rune-drawn frames (`Titlebar::own_frame` is ignored here).
     #[inline(always)]
     pub fn set_titlebar(&mut self, titlebar: crate::Titlebar) { self.core.set_titlebar(titlebar); }
     /// The user's accent colour (System Settings › Appearance on macOS) for this window's

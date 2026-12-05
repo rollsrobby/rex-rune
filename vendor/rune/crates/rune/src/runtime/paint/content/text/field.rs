@@ -23,9 +23,13 @@ impl RuntimeCore {
         } else {
             (f32::NEG_INFINITY, f32::INFINITY)
         };
-        let (shown_a, shown_b) = flow
-            .pieces_in(top, bottom)
-            .fold((usize::MAX, 0), |(lo, hi), p| (lo.min(p.start), hi.max(p.end.saturating_add(1))));
+        let shown_bytes = flow.pieces_in(top, bottom).fold(None, |acc: Option<(usize, usize)>, p| {
+            let end = p.end.saturating_add(1);
+            Some(match acc {
+                Some((lo, hi)) => (lo.min(p.start), hi.max(end)),
+                None => (p.start, end),
+            })
+        });
         let departing = self.motion.flights().iter().any(|f| {
             f.departs(&n.path, n.key.as_deref()) && f.alphas(f.destination, now, self.reduced_motion).0 > 0.0
         });
@@ -36,17 +40,25 @@ impl RuntimeCore {
             } else {
                 (spec.cold.text_indent * s).clamp(-1e7, 1e7).round() * tk
             };
-            let pl_indent = spec.cold.blocks.first().map_or(0.0, |b| (b.indent_pt(spec.style.size) * s).round() * tk) + ti;
+            let code_layout = spec.cold.code_block_style.layout();
+            let pl_code = spec.cold.blocks.first() == Some(&crate::edit::Block::Code);
+            let pl_indent = if pl_code {
+                let digits = if code_layout.line_numbers { crate::text::code_run_digits(&spec.cold.blocks, 0) } else { 0 };
+                code_layout.line_geometry(spec.style.size, s, digits).text_x * tk + ti
+            } else {
+                spec.cold.blocks.first().map_or(0.0, |b| (b.indent_pt(spec.style.size) * s).round() * tk) + ti
+            };
             // A one-line field's placeholder stays on its line, cut by the field's clip, as its
             // text does; a multi-line field's wraps at its width.
             let wrap = (!inp.single_line).then(|| (x1 - x0 - pl_indent).max(0.0) / tk.max(1e-4) + FIT_SLACK);
             // A by-paragraph field's placeholder is a `dir="auto"` text of its own, as
             // Desktop's composer draws it: in its own direction, its field's padding with it.
             let own = spec.by_paragraph(true);
-            let options = crate::text::RichLayoutOptions::new().flow(match spec.dir {
-                crate::el::TextDir::Fixed(f) if !own => Some(f),
-                _ => None,
-            });
+            let options = match spec.dir {
+                crate::el::TextDir::ByteOrder => crate::text::RichLayoutOptions::new().byte_order(true),
+                crate::el::TextDir::Fixed(f) if !own => crate::text::RichLayoutOptions::new().flow(Some(f)),
+                _ => crate::text::RichLayoutOptions::new(),
+            };
             let pl_style = inp.placeholder_style.unwrap_or(spec.style);
             let pl = self.text.layout_rich_with(&inp.placeholder, &[], pl_style, s, wrap, options);
             let pl_flow = crate::el::Flow::of_layout(&pl);
@@ -64,8 +76,16 @@ impl RuntimeCore {
                 clip
             };
             let pl_h = crate::text::spec_height(&pl, pl_style, s, spec.exact_lines) * tk;
-            let pl_origin = [pl_x, text_y(spec, y0 - off[1], y1 - off[1], pl_h)];
-            let pl_r_origin = if scale_motion == ScaleMotion::Still { pl_origin } else { [0.0, 0.0] };
+            let pl_vgap = if pl_code { (code_layout.margin_y_px(s) + code_layout.layout_pad_y_px(s)) * tk } else { 0.0 };
+            let pl_origin = [pl_x, text_y(spec, y0 - off[1], y1 - off[1], pl_h) + pl_vgap];
+            let pl_r_origin = match (scale_motion, leaf.still_origin) {
+                (ScaleMotion::Still, _) => pl_origin,
+                (ScaleMotion::Moving, Some(so)) if tk > 1e-4 => [
+                    so[0] + (pl_origin[0] - rest_origin[0]) * (raster / tk),
+                    so[1] + (pl_origin[1] - rest_origin[1]) * (raster / tk),
+                ],
+                _ => [0.0, 0.0],
+            };
             self.paint.glyph_scratch.clear();
             self.text.set_glyph_inks(inp.placeholder_color, &[]);
             self.text.set_glide(glide);
@@ -94,23 +114,28 @@ impl RuntimeCore {
             let (a, b) = e.range();
             let (highlight, ink) = inp
                 .selection_style
-                .map_or((inp.selection, None), |st| st.pick(self.host.window_focused != Some(false)));
+                .map_or((inp.selection, None), |st| st.pick(self.caret_window_focused()));
             let hl_premul = premul(highlight, o, srgb);
             if a != b && e.preedit().is_none() {
                 let (da, db) = e.display_selection_range(a, b);
                 // An inactive window paints a field's selection in its inactive pair, as a browser does.
-                selectable::push_field_selection(
-                    &mut self.instances,
-                    flow,
-                    da.max(shown_a),
-                    db.min(shown_b),
-                    origin,
-                    tk,
-                    hl_premul,
-                    s,
-                    clip,
-                    fade,
-                );
+                if let Some((shown_a, shown_b)) = shown_bytes {
+                    let (sa, sb) = (da.max(shown_a), db.min(shown_b));
+                    if sa < sb {
+                        selectable::push_field_selection(
+                            &mut self.instances,
+                            flow,
+                            sa,
+                            sb,
+                            origin,
+                            tk,
+                            hl_premul,
+                            s,
+                            clip,
+                            fade,
+                        );
+                    }
+                }
                 leaf.selected_ink = ink.map(|c| (da, db, premul(c, o, srgb)));
             }
             // A range selection hides the caret, as a browser's field and a native one do.
@@ -120,19 +145,24 @@ impl RuntimeCore {
             if e.has_extra_carets() && e.preedit().is_none() {
                 for (sa, sf, aff) in e.secondary_carets() {
                     if sa != sf {
-                        let (da, db) = e.display_selection_range(sa.min(sf), sa.max(sf));
-                        selectable::push_field_selection(
-                            &mut self.instances,
-                            flow,
-                            da.max(shown_a),
-                            db.min(shown_b),
-                            origin,
-                            tk,
-                            hl_premul,
-                            s,
-                            clip,
-                            fade,
-                        );
+                        if let Some((shown_a, shown_b)) = shown_bytes {
+                            let (da, db) = e.display_selection_range(sa.min(sf), sa.max(sf));
+                            let (ca, cb) = (da.max(shown_a), db.min(shown_b));
+                            if ca < cb {
+                                selectable::push_field_selection(
+                                    &mut self.instances,
+                                    flow,
+                                    ca,
+                                    cb,
+                                    origin,
+                                    tk,
+                                    hl_premul,
+                                    s,
+                                    clip,
+                                    fade,
+                                );
+                            }
+                        }
                     } else if input_caret.is_some() {
                         let bb = flow.caret(e.display_index(sf).min(spec.content.len()), aff, 1.5 * s);
                         let (cx, cy) = (origin[0] + bb.x0 as f32 * tk, origin[1] + bb.y0 as f32 * tk);
@@ -151,7 +181,7 @@ impl RuntimeCore {
             // clause being converted, each clause a point short at both ends so clauses
             // read apart, as Chromium draws them (`CompositionMarkerPainter`).
             if e.preedit().is_some() {
-                let pa = e.range().0;
+                let pa = e.display_preedit_start();
                 for clause in e.preedit_clauses() {
                     let (a, b, thick) = (pa + clause.range().start, pa + clause.range().end, if clause.is_target() { 2.0 } else { 1.0 });
                     for (bb, _) in flow.range_boxes(a, b, false) {
@@ -170,20 +200,30 @@ impl RuntimeCore {
             }
         }
         // Misspelled words (`El::spellcheck`), but the one the caret is typing.
-        if inp.spellcheck && !e.is_secure() && !read_only && e.preedit().is_none() && !departing {
+        if inp.spellcheck
+            && !e.is_secure()
+            && !read_only
+            && e.preedit().is_none()
+            && !departing
+            && let Some((shown_a, shown_b)) = shown_bytes
+        {
             // Windows, Linux and the web check word by word, so the paragraphs shown are
             // checked alone: a 20,000-line draft hashes and walks only what's on screen.
             // macOS finds each text's language from the whole of it.
-            let (from, to) = (shown_a.min(e.text.len()), shown_b.min(e.text.len()));
+            let (from, to) = if e.has_display_transforms() {
+                (e.model_index_start(shown_a).min(e.text.len()), e.model_index(shown_b).min(e.text.len()))
+            } else {
+                (shown_a.min(e.text.len()), shown_b.min(e.text.len()))
+            };
+            let slice = e.text.get(from..to);
             let found = if cfg!(any(
                 target_os = "windows",
                 all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell")
             )) && (from > 0 || to < e.text.len())
-                && e.text.is_char_boundary(from)
-                && e.text.is_char_boundary(to)
+                && let Some(sub) = slice
             {
                 std::rc::Rc::new(
-                    crate::spell::misspelled(&e.text[from..to], Some(self.frame.live.waker()))
+                    crate::spell::misspelled(sub, Some(self.frame.live.waker()))
                         .iter()
                         .map(|&(a, b)| (a + from, b + from))
                         .collect::<Vec<_>>(),
@@ -193,11 +233,7 @@ impl RuntimeCore {
             };
             // The word typing left the caret in waits unmarked until the pause ends (`spell::pause`).
             // Typing shows in the paragraphs shown, the caret's among them.
-            let watched = if e.text.is_char_boundary(from) && e.text.is_char_boundary(to) {
-                &e.text[from..to]
-            } else {
-                e.text.as_str()
-            };
+            let watched = slice.unwrap_or(e.text.as_str());
             let caret = if e.focused {
                 crate::spell::pause::observe(&mut self.edit.spell_watch, &n.path, watched, e.range(), self.clock)
             } else {
@@ -206,7 +242,7 @@ impl RuntimeCore {
             let color = premul(SPELLING, o, srgb);
             for &(a, b) in found.iter().filter(|&&(a, b)| caret.is_none_or(|c| c < a || c > b)) {
                 let (da, db) = e.display_selection_range(a, b);
-                if db < shown_a || da > shown_b {
+                if da >= db || db < shown_a || da > shown_b {
                     continue;
                 }
                 for (bb, baseline) in flow.range_boxes(da, db, false) {
@@ -247,7 +283,7 @@ impl RuntimeCore {
             let (highlight, ink) = spec
                 .cold
                 .selection_style
-                .map_or((spec.cold.selection, None), |st| st.pick(self.host.window_focused != Some(false)));
+                .map_or((spec.cold.selection, None), |st| st.pick(self.caret_window_focused()));
             selectable::push_selection(
                 &mut self.instances,
                 flow,
@@ -336,3 +372,7 @@ impl RuntimeCore {
         self.paint.extra_carets_scratch.clear();
     }
 }
+
+#[cfg(test)]
+#[path = "field_tests.rs"]
+mod tests;

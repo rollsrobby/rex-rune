@@ -58,6 +58,7 @@ pub(super) struct NodeLayers<'a> {
     pub(super) dissolve: bool,
     pub(super) additive_parent: bool,
     pub(super) is_flight: bool,
+    pub(super) allow_cache: bool,
     pub(super) own_turn: Option<f32>,
     pub(super) node_turn: Option<&'a Turn>,
     pub(super) next: Option<usize>,
@@ -99,7 +100,7 @@ impl paint_state::PaintState {
         // Matched flights paint last (see `update_layer_paint_order`).
         ((flying || tree.has_sticky || tree.has_raise || tree.has_paint_order || !self.lifted_anchors.is_empty()) && !self.layer_paint_order.is_empty()) || self.layer_paint_order.windows(2).any(|pair| {
             let n = &tree.nodes[pair[0]];
-            tree.nodes[pair[1]].parent == Some(pair[0]) && ((tree.has_dissolve && self.dissolve_scratch[pair[0]]) || n.vis_flags.cache() || n.vis.clip_radius.is_some() || n.vis.group_opacity.is_some() || n.group_fade || n.collapsing
+            tree.nodes[pair[1]].parent == Some(pair[0]) && ((tree.has_dissolve && self.dissolve_scratch[pair[0]]) || n.vis_flags.cache() || n.vis.clip_radius.is_some() || n.vis.group_opacity.is_some() || n.vis.cold.get().is_some_and(|vc| vc.shader.is_some()) || n.group_fade || n.collapsing
                 || n.vis.layer_opacity < 1.0 || fades(n.looping.as_deref().copied())
                 || scene.presented(n.id).is_some_and(|p| (p.opacity > 0.0 && p.opacity < 1.0) || p.blur > 0.0 || p.transform.rotate.abs() > 1e-6))
         })
@@ -148,6 +149,40 @@ impl paint_state::PaintState {
 impl RuntimeCore {
     // Phases of `build`'s single paint loop; keep them inlined into it.
     #[inline(always)]
+    fn clamp_to_scroll_viewport(&self, node_idx: usize, mut mask: [f32; 4], snap_disabled: bool, s: f32) -> [f32; 4] {
+        let n = &self.tree.nodes[node_idx];
+        if !n.vis.cold.get().is_some_and(|c| c.clip_in_scroll) {
+            return mask;
+        }
+        let Some(v) = std::iter::successors(
+            n.parent.filter(|_| n.above.is_none()),
+            |&p| self.tree.nodes[p].parent.filter(|_| self.tree.nodes[p].above.is_none()),
+        )
+        .find(|&p| self.tree.nodes[p].scroll.is_some()) else {
+            return mask;
+        };
+        let [dx, dy, dw, dh] = self.paint.unturned_drawn.get(v)
+            .filter(|_| self.paint.inh_scratch[v].turn != 0)
+            .map_or_else(|| self.paint.drawn[v], |&(b, _)| [b[0], b[1], b[2] - b[0], b[3] - b[1]]);
+        let vr = if snap_disabled || self.tree.nodes[v].vis_flags.no_pixel_snap() {
+            [dx * s, dy * s, (dx + dw) * s, (dy + dh) * s]
+        } else {
+            let snap_px = |pt: f32| grid(pt, s) * s;
+            [snap_px(dx), snap_px(dy), snap_px(dx + dw), snap_px(dy + dh)]
+        };
+        let axes = self.tree.nodes[v].scroll_axes;
+        if axes.x() {
+            mask[0] = mask[0].max(vr[0]);
+            mask[2] = mask[2].min(vr[2]);
+        }
+        if axes.y() {
+            mask[1] = mask[1].max(vr[1]);
+            mask[3] = mask[3].min(vr[3]);
+        }
+        mask
+    }
+
+    #[inline(always)]
     pub(super) fn prepare_dissolve(&mut self) {
         let n_nodes = self.tree.nodes.len();
         // One linear pass, including retained exits, Live opacity, presence and loops. Reuse
@@ -178,6 +213,7 @@ impl RuntimeCore {
     pub(super) fn reopen_raised_layers(
         &mut self,
         node_parent: Option<usize>,
+        stop_at: Option<usize>,
         pinh: &mut Inh,
         pcold: &mut InhCold,
         layers: &mut Vec<(usize, usize, usize)>,
@@ -198,6 +234,7 @@ impl RuntimeCore {
         let mut parent = node_parent;
         while let Some(p) = parent {
             chain.push(p);
+            if stop_at == Some(p) { break; }
             parent = self.tree.nodes[p].parent;
         }
         for &p in chain.iter().rev() {
@@ -213,16 +250,18 @@ impl RuntimeCore {
             if let Some(radius) = ancestor.vis.clip_radius {
                 let [x, y, w, h] = self.paint.unturned_drawn.get(p).filter(|_| k != 0)
                     .map_or_else(|| self.paint.drawn[p].map(|v| v * s), |&(b, _)| [b[0] * s, b[1] * s, (b[2] - b[0]) * s, (b[3] - b[1]) * s]);
+                let mask = self.clamp_to_scroll_viewport(p, [x, y, x + w, y + h], pinh.snap_off() || ancestor.vis_flags.no_pixel_snap(), s);
+                let (mw, mh) = ((mask[2] - mask[0]).max(0.0), (mask[3] - mask[1]).max(0.0));
                 let radii = ancestor.vis.clip_corners.unwrap_or_else(|| {
                     if ancestor.vis.radii() != [0.0; 4] {
                         self.scene.presented(ancestor.id).map_or(ancestor.vis.radii(), |p| p.radius.0)
                     } else { [radius; 4] }
                 }).map(|radius| {
-                    let radius = (radius.max(0.0) * self.paint.inh_scratch[p].scale * s).min(w.min(h) * 0.5);
+                    let radius = (radius.max(0.0) * self.paint.inh_scratch[p].scale * s).min(mw.min(mh) * 0.5);
                     if ancestor.vis_flags.continuous_corners() { -radius } else { radius }
                 });
                 let start = self.instances.len();
-                let mut marker = Instance::begin_layer([x, y, w, h], [x, y, x + w, y + h], Default::default());
+                let mut marker = Instance::begin_layer([mask[0], mask[1], mw, mh], mask, Default::default());
                 marker.round_clip_corners(radii);
                 self.instances.push(marker);
                 layers.push((p, start, surfaces_len));
@@ -263,12 +302,12 @@ impl RuntimeCore {
         let NodeLayers {
             i, s, now, p, pinh, pcold, r, r_exact, radii, w, h, sc, scale_target, m,
             effective_opacity, paint_own, hairline_alpha, mark, visible, dissolve,
-            additive_parent, is_flight, own_turn, node_turn, next, scale_motion, vp,
+            additive_parent, is_flight, allow_cache, own_turn, node_turn, next, scale_motion, vp,
             paint_state_hash, glyph_count, clip, fade, fade_origin, rounded, isolate,
             layers, active_cache,
         } = node;
         let n = &self.tree.nodes[i];
-        if n.vis_flags.cache() && self.paint.cache_live_scratch[i]
+        if allow_cache && n.vis_flags.cache() && self.paint.cache_live_scratch[i]
             && let Some(entry) = self.paint.node_caches.get_mut(&n.id)
         {
             entry.phase = RasterPhase::Live;
@@ -280,7 +319,7 @@ impl RuntimeCore {
         // live until it rests instead of trusting a partial content hash or allocating a
         // new raster on each commit. Live-only transforms still composite the old raster.
         let mut committed_scale_moving = false;
-        if n.vis_flags.cache() && let Some(entry) = self.paint.node_caches.get_mut(&n.id)
+        if allow_cache && n.vis_flags.cache() && let Some(entry) = self.paint.node_caches.get_mut(&n.id)
             && entry.commit_gen != self.commit.commit_gen()
         {
             if let Some(target) = scale_target {
@@ -292,7 +331,8 @@ impl RuntimeCore {
                 self.paint.scale_frame = Some(frame);
             }
         }
-        if n.vis_flags.cache() && active_cache.is_none() && !is_flight && !skip_paint && !self.paint.cache_live_scratch[i]
+        let own_shader = n.vis.cold.get().and_then(|vc| vc.shader.as_ref()).cloned();
+        if allow_cache && n.vis_flags.cache() && own_shader.is_none() && active_cache.is_none() && !is_flight && !skip_paint && !self.paint.cache_live_scratch[i]
             && !committed_scale_moving && own_turn.is_none()
             && effective_opacity > 0.001 && w > 0.0 && h > 0.0
         {
@@ -338,6 +378,8 @@ impl RuntimeCore {
             }
         }
         // A negative clip radius rounds with continuous corners (`render::corner_extent`).
+        let mask_r = self.clamp_to_scroll_viewport(i, r, pinh.snap_off() || n.vis_flags.no_pixel_snap(), s);
+        let (mw, mh) = ((mask_r[2] - mask_r[0]).max(0.0), (mask_r[3] - mask_r[1]).max(0.0));
         let mut own_round = n.vis.clip_corners.or_else(|| {
             n.vis.clip_radius.map(|radius| {
                 if n.vis.radii() != [0.0; 4] {
@@ -347,12 +389,12 @@ impl RuntimeCore {
                 }
             })
         }).map(|radii| {
-            let half = w.min(h) * 0.5;
+            let half = mw.min(mh) * 0.5;
             let radii = radii.map(|radius| {
                 let r = (radius.max(0.0) * sc * s).min(half);
                 if n.vis_flags.continuous_corners() && r > 0.0 { -r } else { r }
             });
-            (r, radii)
+            (mask_r, radii)
         });
         let mut hit_clip = intersect(pinh.clip, *clip);
         if let Some((rect, _)) = own_round { hit_clip = intersect(hit_clip, rect); }
@@ -423,7 +465,8 @@ impl RuntimeCore {
             || n.input.as_ref().is_some_and(|i| i.single_line)
             || self.truncate_clip(i, (r, r_exact), sc, *clip).is_some()
             || (n.collapsing && n.vis.clip.is_none() && n.scroll.is_none()));
-        *isolate |= open_cache || rounded_isolate;
+        let shader_isolate = own_shader.is_some() && effective_opacity > 0.001 && w > 0.0 && h > 0.0;
+        *isolate |= open_cache || rounded_isolate || shader_isolate;
         // A soft clip fades each primitive on its own, so where one paints over another (an
         // image over its placeholder fill, a label over its bubble) the one beneath shows
         // through the fade, and the stack brightens or darkens towards the edge. A stack that
@@ -440,7 +483,7 @@ impl RuntimeCore {
         // of this element's own opacity-only layer (and ahead of its own fill, border and shadows),
         // matching `El::backdrop_blur`: self-fades keep seeing the real backdrop, while fading
         // ancestors still isolate as Backdrop Roots.
-        let own_layer_is_non_opacity = p.blur > 0.0 || dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate;
+        let own_layer_is_non_opacity = p.blur > 0.0 || dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate || shader_isolate;
         let mut effect_emitted = false;
         if !own_layer_is_non_opacity
             && let Some(effect) = n.vis.effect
@@ -476,6 +519,27 @@ impl RuntimeCore {
                     blur: p.blur * sc * s, clip_radius: 0.0 });
             marker.fade = crate::render::pack_fade(*fade, *fade_origin, *clip);
             if let Some((_, radii)) = *rounded { marker.round_clip_corners(radii); }
+            if shader_isolate && let Some(shader) = own_shader.as_ref() {
+                let eff_scale = (sc * s).max(1e-4);
+                let (params, param_count) = shader.uniform_data().resolve();
+                let time = if shader.uses_clock() { self.t as f32 } else { 0.0 };
+                if shader.uses_clock() && visible {
+                    self.paint.shader_clocks_active = true;
+                }
+                let draw = crate::render::ElementShaderDraw::new(
+                    start_idx as u32,
+                    shader.spec().clone(),
+                    [w / eff_scale, h / eff_scale],
+                    [r[0], r[1], w, h],
+                    eff_scale,
+                    time,
+                    params,
+                    param_count,
+                );
+                marker.params[3] = crate::render::LAYER_SHADER_PARAM;
+                marker.uv = crate::render::pack_u64_f32(draw.state_hash);
+                self.paint.element_shaders.push(draw);
+            }
             self.instances.push(marker);
             // Clip the completed layer, never its inputs (including off-wall blur taps).
             *clip = NO_CLIP; *fade = [0.0; 4]; *fade_origin = NO_CLIP; *rounded = None;
@@ -488,6 +552,7 @@ impl RuntimeCore {
                     h.write_u64(paint_state_hash);
                     h.write_u64(self.paint.cache_paint_scratch[i]);
                     h.write_u32(pinh.group.to_bits());
+                    h.write_u32(pcold.brightness.to_bits());
                     h.finish()
                 };
                 let (scale, pass, frame) =
@@ -508,12 +573,16 @@ impl RuntimeCore {
                     instance_start: start_idx,
                     origin: [r[0], r[1]],
                     size: [w, h],
+                    outer_clip: hit_clip,
+                    vp,
+                    outer_turn: node_turn.copied(),
                     cur_scale: eff_scale,
                     scale,
                     env_scale: s,
                     effective_opacity,
                     material_start: self.paint.materials.len(),
-                    fallback_start: self.paint.material_fallbacks.len(),
+                    #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+                    windows_material_start: self.paint.windows_material_draws.len(),
                     paint_hash,
                     pass,
                 });

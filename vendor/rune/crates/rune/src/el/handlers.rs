@@ -203,6 +203,23 @@ impl El {
         self.handlers.press_on_down = true;
         self
     }
+    /// On macOS (native and web), keep `Ctrl` + primary click over this element or anything
+    /// inside it as a primary press with [`Mods::ctrl`](crate::Mods::ctrl) set instead of
+    /// translating it into a secondary (context-menu) press. A real secondary button still
+    /// reaches [`El::on_secondary_press`]; off macOS, `Ctrl` + primary is a primary press
+    /// already, so this changes nothing there.
+    ///
+    /// ```no_run
+    /// # use rune::{Drag, El, el};
+    /// # struct Canvas { panning: bool }
+    /// let _: El = el()
+    ///     .control_click_presses()
+    ///     .on_drag(|c: &mut Canvas, _d: &mut Drag, tx| c.panning = tx.mods().ctrl);
+    /// ```
+    pub fn control_click_presses(mut self) -> Self {
+        self.handlers.control_click_presses = true;
+        self
+    }
     /// How far (points) the pointer travels from the press before this element's
     /// [`El::drag_out`] starts (straight-line) or its [`El::claims_drag_axis`] takes over a
     /// descendant's press under a mouse (along or across the claimed axis), instead of
@@ -288,12 +305,15 @@ pub struct Drag {
     pub dy: f32,
     /// Scratch kept across one gesture's phases (e.g. a grab offset).
     pub data: f32,
+    /// Two-component scratch kept across one gesture's phases (e.g. a 2D grab offset).
+    pub(crate) data_xy: [f32; 2],
     /// Which click of a run the press is, the same on every phase: 1, then 2 and 3 (and on, as
     /// AppKit's `clickCount`) for presses on this element each within the double-click
     /// interval and 4 pt of the one before. A press that drags past 4 pt ends the run. A text
     /// view selects by words on 2 and lines on 3, and extends by them as the drag moves.
     pub clicks: u32,
     pub(crate) cancelled: bool,
+    pub(crate) escaped: bool,
     /// Resolved layout flow of the dragged element (`Flow::Rtl`).
     pub(crate) rtl: bool,
     /// The pointer in window points.
@@ -306,9 +326,18 @@ pub struct Drag {
 
 impl Drag {
     /// On `Phase::Up`: the gesture ended without a drop (Escape, the window lost focus, or the
-    /// pointer was taken away). Put back whatever the drag moved.
+    /// pointer was taken away). Put back whatever the drag moved. Use [`Drag::escaped`] to
+    /// distinguish an Escape cancellation from one the system or another interaction took away.
     pub fn cancelled(&self) -> bool {
         self.cancelled
+    }
+
+    /// On `Phase::Up`: Escape cancelled the gesture. [`Drag::cancelled`] is true as well. A
+    /// gesture cancelled any other way (focus loss, a lost or cancelled touch, a modal, a
+    /// second press, a scroll or drag-axis claim, `cancel_pointer`) is not escaped, so a view
+    /// that closes on Escape can tell them apart: the Escape itself never reaches a key handler.
+    pub fn escaped(&self) -> bool {
+        self.escaped
     }
 
     /// Which window edge started this gesture inside [`El::on_edge_drag`], or `None` inside
@@ -361,6 +390,18 @@ impl Drag {
     /// and where the system hides window positions (Wayland).
     pub fn screen_point(&self) -> Option<(i32, i32)> {
         self.screen
+    }
+
+    /// Two-component scratch kept across one gesture's phases (as [`Drag::data`] keeps one
+    /// `f32`, for a 2D grab offset or starting position). Starts at `[0.0, 0.0]` on
+    /// `Phase::Down`.
+    pub fn data_xy(&self) -> [f32; 2] {
+        self.data_xy
+    }
+
+    /// Stores two-component scratch for the remaining phases of this gesture.
+    pub fn set_data_xy(&mut self, value: [f32; 2]) {
+        self.data_xy = value;
     }
 }
 
@@ -602,6 +643,27 @@ impl El {
         self.handlers.pointer_lock = Some(Rc::new(move |s, delta, tx| f(downcast::<S>(s), delta, tx)));
         #[cfg(debug_assertions)]
         { self.handlers.sites.pointer_lock = Some(std::panic::Location::caller()); }
+        self
+    }
+
+    /// Marks this element's handlers and text edits as local to the active window in shared-state
+    /// windows ([`App::shared_window`](crate::App::shared_window), [`Tx::open_shared_window`])
+    /// and sibling web islands ([`WebIsland`](crate::WebIsland)).
+    ///
+    /// When `true`, running a handler or edit bound to this element—or to a descendant that does
+    /// not override it with `local_only(false)`—commits this window's own view normally without
+    /// bumping the shared revision or waking peer windows. This lets `Tx`-less handlers such as
+    /// [`El::on_edit`], [`El::on_press`], [`El::on_hover`], and [`El::on_double_press`] (as well
+    /// as typing, caret moves, pastes, and IME edits in a [`text_input`](crate::text_input)) stay
+    /// local to the active window just like calling [`Tx::local_only`].
+    ///
+    /// Pass `false` on a descendant inside a `local_only(true)` subtree to restore shared-window
+    /// invalidation for that control.
+    pub fn local_only(mut self, local_only: bool) -> Self {
+        self.handlers.local_only = Some(local_only);
+        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            input.local_only = local_only;
+        }
         self
     }
 }

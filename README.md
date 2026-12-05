@@ -101,8 +101,10 @@ client, launcher and icons, never the `rex` server.
   sounds, per-kind switches, tab mute, service check and test.
 - **Shortcuts.** Layered keymaps from defaults, `init.lua`, `shortcuts.json` and
   recording, with host-defined modes, the innermost active one named in a chip,
-  and multi-key sequences. Commands lists actions; Rex action compatibility is
-  a focused subset, not Mac parity.
+  and multi-key sequences. Commands lists actions and finds them by name or by
+  abbreviation (`splr` for Split right), lighting the matched letters; the
+  switcher, theme, font, host, move-pane and Add host lists and Settings search
+  do the same. Rex action compatibility is a focused subset, not Mac parity.
 - **Remote control and script prompts.** Remote control is off by default for every host. When enabled, clients on that host can change the view and mute tabs. Hosts that already have Remote control on can now open web links. On Linux, BSD, and macOS, `rex open URL` opens HTTP and HTTPS links in the default browser. See [Remote control](docs/shortcuts.md#remote-control) for the supported actions and limits. On API 17+ hosts, Lua scripts and actions can ask `rex.ui.input` and `rex.ui.pick` questions in an anti-spoofing modal (or waiting toolbar chip) controlled per host by **Allow script prompts** in Settings -> Remote Hosts.
 - **Settings and maintenance.** Server facts, duration, confirmed **Stop
   server…** and a local **Pair device…** QR dialog that sends no server request;
@@ -182,13 +184,13 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
 
-Rust 1.96+, Zig 0.17.x and the platform libraries are required. Mise and Nix
+Rust 1.99+, Zig 0.17.x and the platform libraries are required. Mise and Nix
 recipes, macOS and Windows builds, private-server acceptance scripts and vendored
 patches are in [Building and development](docs/building.md). The code layout,
 conventions and platform boundary rules are in [AGENTS.md](AGENTS.md). Release
 signing and verification are in [Publishing a binary release](docs/releases.md).
 
-The Rune toolkit is pinned to `8a40d595204b5cdf53dff8306b263856ecee5237`.
+The Rune toolkit is pinned to `3b6bef2b9d5f56b28029eda9e26b2ff14cdb704b`.
 The [vendoring notes](vendor/rune/README.md) cover the presentation override,
 system appearance, GSettings bus handling, native titlebar drag threshold and
 the IME purpose read-back used by tests.
@@ -233,10 +235,10 @@ details are in [Building and
 development](docs/building.md#vendored-dependencies).
 
 Thanks to [Superlogical Rex](https://www.superlogical.com/rex) for the server
-and protocol this client follows (API revision 27, with revisions 0-26 also
+and protocol this client follows (API revision 31, with revisions 0-30 also
 supported), and to [m4nik1/rex-linux-client](https://github.com/m4nik1/rex-linux-client)
 and [noahdunnagan/rmx](https://github.com/noahdunnagan/rmx) for protocol work
 that served as references.
 
-See [the API compatibility record](docs/server-api27.md) for the tested Rex
+See [the API compatibility record](docs/server-api28.md) for the tested Rex
 snapshots and their wire behavior.

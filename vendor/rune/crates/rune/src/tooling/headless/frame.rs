@@ -51,6 +51,7 @@ pub(super) struct FrameShot {
 pub(super) struct PreparedHeadlessFrame {
     encoder: wgpu::CommandEncoder,
     shot: FrameShot,
+    capture: Option<crate::frame::capture::GpuCaptureBatch>,
 }
 
 /// Persistent offscreen rendering resources and frame-to-frame state owned by `run_headless`.
@@ -91,6 +92,8 @@ pub(super) struct HeadlessLoop<'a> {
     pub(super) placed: Option<Value>,
     pub(super) wake: super::HeadlessWake,
     pub(super) settle_outcome: Option<SettleReadyOutcome>,
+    pub(super) crop_locked: bool,
+    pub(super) clip_crop: &'a Cell<Option<[u32; 4]>>,
     pub(super) snap_crop: &'a Cell<Option<[u32; 4]>>,
     pub(super) cpu_boot: &'a RefCell<Option<crate::render::cpu_boot::tool::Tool>>,
     pub(super) loop_check: loop_check::Tally,
@@ -348,6 +351,7 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
         RenderPrep::Ready(PreparedHeadlessFrame {
             encoder,
             shot: FrameShot { shot, chrome, size: s.size, wp: s.wp, hp: s.hp },
+            capture: None,
         })
     }
 
@@ -375,15 +379,37 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
             false
         };
         if let Some((ov, ui)) = s.overlay.as_mut() {
-            let ort = ov.frame(self.real_t, info.dt, self.app.rt().backdrop_dark().unwrap_or(s.dark));
+            let rt = self.app.rt();
+            let ort = ov.frame(self.real_t, info.dt, rt.effective_color_scheme().surface_dark(rt.backdrop_dark(), s.dark));
             if !ort.instances.is_empty() {
                 ui.set_fade_stops(ort.fade_stops());
+                ui.set_element_shaders(ort.element_shaders());
                 ui.prepare_ui(&s.gpu.device, &s.gpu.queue, &mut ort.text.atlas, &ort.instances, (s.wp, s.hp));
                 ui.draw_over(&mut prepared.encoder, view);
             }
         }
+        let captures = self.app.rt_mut().take_frame_captures();
+        if !captures.is_empty() {
+            let src_texture = s.alpha.as_ref().map_or(s.target.texture(), |a| a.texture());
+            prepared.capture = crate::frame::capture::encode_gpu_captures(
+                &s.gpu.device,
+                &mut prepared.encoder,
+                src_texture,
+                true,
+                s.target_format,
+                (s.wp, s.hp),
+                s.scale,
+                captures,
+                &mut |id, res| self.app.rt_mut().answer_frame_capture(id, res),
+            );
+        }
         if let Some(alpha) = &s.alpha {
             alpha.draw(&mut prepared.encoder, &s.target.view);
+        }
+        if !s.crop_locked && self.k >= s.start_frame {
+            s.clip_crop.set(crop::clip_rect(self.app.rt(), s.args, s.scale, (s.wp, s.hp)));
+            if let Some(trace) = &mut s.trace { trace.crop(s.clip_crop.get(), s.scale); }
+            s.crop_locked = true;
         }
         if prepared.shot.shot.snap {
             s.snap_crop.set(crop::snap_rect(self.app.rt(), s.args, s.scale, (s.wp, s.hp)));
@@ -405,6 +431,15 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
         s.in_flight.push(submission);
         self.encoded_stamp = s.reports.stamp();
         if self.want_pixels { s.readback.submitted(); }
+        if let Some(batch) = prepared.capture {
+            for (id, res) in batch.finish_blocking(&s.gpu.device) {
+                self.app.rt_mut().answer_frame_capture(id, res);
+            }
+        }
+        let rt = self.app.rt_mut();
+        for id in rt.take_after_presented() {
+            rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
+        }
         crate::time::now()
     }
 
@@ -439,6 +474,7 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
                 cpu_ms,
             });
         }
+        s.idle &= !info.animating;
         s.cpu_ms.push(ms);
         if self.k > 0 {
             if info.animating { s.anim_ms.push(ms) } else { s.rest_ms.push(ms) }
@@ -448,7 +484,8 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
             rune_gpu::health::poll(&s.gpu.device, wgpu::PollType::wait_indefinitely()).ok();
             s.in_flight.clear();
         }
-        if let Some(tr) = s.trace.as_mut() {
+        // Cropped traces begin with the captured range so their header has the locked crop.
+        if let Some(tr) = s.trace.as_mut() && (!s.args.capture_crop_requested() || s.crop_locked) {
             tr.frame_timed_core(self.app.rt_mut(), self.real_t * 1000.0, ms, FrameTiming::default());
         }
         if let Some(g) = s.gate.as_mut() { self.app.gate_frame(g, info.animating); }

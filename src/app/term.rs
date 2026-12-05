@@ -4,7 +4,8 @@ use super::{
     keys,
     sprites::Sprite,
     theme::{
-        MIDNIGHT, Palette, SEARCH_CURRENT, SEARCH_MATCH, SEARCH_OUTLINE, SEARCH_RADIUS, mix, rgb,
+        MIDNIGHT, Palette, SEARCH_CURRENT, SEARCH_MATCH, SEARCH_OUTLINE, SEARCH_RADIUS, STILL, mix,
+        rgb,
     },
 };
 use ghostty_vt::style::Underline;
@@ -822,6 +823,37 @@ impl Term {
         self.send(Command::Mouse(payload));
     }
 
+    /// Route whole wheel lines to the program or local history. Shift always stays local.
+    pub fn scroll_wheel(&mut self, at: (u16, u16), lines: i32, shift: bool) {
+        if lines == 0 {
+            return;
+        }
+        if !shift && self.status().live {
+            if self.tracking() {
+                self.send_wheel(at, lines);
+                return;
+            }
+            if self
+                .frame
+                .as_ref()
+                .is_some_and(|f| f.alt_screen && f.alternate_scroll)
+            {
+                let key = if lines < 0 { "up" } else { "down" };
+                if let Some(payloads) = keys::synthesize(key) {
+                    // Use ordinary key input so server bindings and terminal key modes apply.
+                    // Match the mouse-report limit for a single large wheel event.
+                    for _ in 0..lines.unsigned_abs().min(8) {
+                        for payload in &payloads {
+                            self.send(Command::Key(payload.clone()));
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        self.send(Command::Scroll(lines as isize));
+    }
+
     /// A wheel turn of whole lines at a cell: negative scrolls up, positive down.
     pub fn send_wheel(&mut self, at: (u16, u16), lines: i32) {
         let step = lines.signum();
@@ -1323,7 +1355,12 @@ fn row_pass(
     let sel = marks.selection;
     // Memoized rows are flattened on their own, so each says again that it never animates:
     // otherwise a glyph run that leaves a changed row fades out over its replacement.
-    let mut row = el().w_full().h(ch).absolute(0., y).instant_changes();
+    let mut row = el()
+        .w_full()
+        .h(ch)
+        .absolute(0., y)
+        .instant_changes()
+        .motion(STILL);
     // Images below text belong between the background and glyph passes.
     if pass != RowPass::Text {
         let mut start = 0;
@@ -1586,6 +1623,7 @@ fn image_el(
     .size(width, height)
     .clip_rounded(0.)
     .instant_changes()
+    .motion(STILL)
     .child(
         el().absolute(-(p.source[0] as f32) * sx, -(p.source[1] as f32) * sy)
             .size(
@@ -1703,29 +1741,20 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
         return el()
             .w_full()
             .h_full()
+            .instant_changes()
+            .motion(STILL)
             .children(look.ime.map(|mode| ime_anchor(0., 0., mode)));
     };
     let visible = term.visible_rows(m.cell);
     let start = frame.display_row_start(visible);
-    let cols = frame.cols as usize;
     let colors = &look.colors;
     let body = colors.body(frame.bg, frame.bg_from_program);
-    let selection = term.selection.map(|(a, b)| (a.min(b), a.max(b)));
-    let in_copy = frame.copy.is_some();
-    let selected_on = |y: usize| {
-        if y >= frame.cells.len() {
-            None
-        } else if in_copy
-            || (term.selection.is_some() && frame.selection_revision == term.selection_revision)
-        {
-            frame.selection_rows.get(y).copied().flatten()
-        } else {
-            selection.and_then(|(a, b)| {
-                let (row0, row1) = (y * cols, y * cols + cols - 1);
-                (a <= row1 && b >= row0).then(|| (a.max(row0) - row0, b.min(row1) - row0))
-            })
-        }
-    };
+    // The terminal owns the selection, so only its own rows are drawn. Guessing the range
+    // from the pointer between two of its frames meant a second engine with its own rule:
+    // Ghostty leaves out a cell the pointer has not crossed 60% of, and the guess did not,
+    // so each pointer event painted the guess and each answer painted over it, a cell under
+    // the pointer flickering back and forth for the whole drag.
+    let selected_on = |y: usize| frame.selection_rows.get(y).copied().flatten();
     let rows = |mut grid: El, pass: RowPass| {
         for (y, cells) in frame.cells.iter().enumerate().skip(start).take(visible) {
             let selected = selected_on(y);
@@ -1788,7 +1817,12 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
         }
         grid
     };
-    let mut grid = el().w_full().h_full().clip_rounded(0.).instant_changes();
+    let mut grid = el()
+        .w_full()
+        .h_full()
+        .clip_rounded(0.)
+        .instant_changes()
+        .motion(STILL);
     if frame.images.is_empty() {
         grid = rows(grid, RowPass::All);
     } else {
@@ -2899,6 +2933,128 @@ mod tests {
                 body,
                 "inverse text is cut out of the block in the pane's fill"
             );
+        }
+    }
+
+    /// A chat card scrolls into a row that held only a side panel: no cell paints the colour its
+    /// position held before.
+    #[test]
+    fn scrolled_rows_never_paint_a_neighbours_colours() {
+        use rex_rune::connection::{Connection, TerminalSender};
+        const PANEL_BG: u32 = 0xc8a26e;
+        const PANEL_FG: u32 = 0x3a2a10;
+        const PANEL_BAR: u32 = 0xe05aa0;
+        const CHAT_BG: u32 = 0x2a2d35;
+        const CHAT_FG: u32 = 0xf0f0f0;
+        const CHAT_BAR: u32 = 0x5a8ae0;
+        const CHAT_COLS: f32 = 20.;
+
+        struct State {
+            term: Term,
+            bare: bool,
+        }
+        let view = |s: &State, _: &mut Cx<State>| {
+            let look = GridLook {
+                cursor: None,
+                cursor_force: None,
+                ime: None,
+                colors: TermColors::default(),
+            };
+            let holder = el().w_full().h_full();
+            // As `panes::card` holds a grid, and with nothing around it that keeps it still.
+            let holder = if s.bare {
+                holder
+            } else {
+                holder.instant_changes().motion(crate::app::theme::STILL)
+            };
+            holder.child(grid("g", &s.term, &clipped_metrics(), look))
+        };
+        let premul = |c: u32| rgb(c).premul_srgb(1.);
+        for bare in [false, true] {
+            for reduced in [false, true] {
+                let mut terminal = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+                    cols: 40,
+                    rows: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+                let mut renderer = rex_rune::terminal::Renderer::new().unwrap();
+                // The panel's header on its own background, then its progress bar.
+                terminal.vt_write(
+                    "\x1b[1;25H\x1b[48;2;200;162;110m\x1b[38;2;58;42;16mMagic   \x1b[0m\
+                     \x1b[38;2;224;90;160m████\x1b[0m"
+                        .as_bytes(),
+                );
+                let before = renderer.frame(&terminal).unwrap();
+                let mut term = Term::new(Connection {
+                    model: Default::default(),
+                    commands: TerminalSender::new(flume::unbounded().0, "s".into(), "b".into()),
+                    wake: flume::unbounded().1,
+                });
+                term.frame = Some(Arc::new(before));
+                term.rect = [0., 0., 400., clipped_metrics().cell.1];
+                let mut rt = crate::app::fonts::test_runtime(
+                    State { term, bare },
+                    view,
+                    (400., 20.),
+                    Env::default(),
+                );
+                rt.set_system_reduced_motion(reduced);
+                rt.frame(1. / 60.);
+                rt.frame(1.);
+
+                // The chat card scrolls into the row's left half, with its own text and bar.
+                terminal.vt_write(
+                    "\x1b[1;1H\x1b[48;2;42;45;53m\x1b[38;2;240;240;240mhello     \
+                     \x1b[38;2;90;138;224m██\x1b[38;2;240;240;240m        \x1b[0m"
+                        .as_bytes(),
+                );
+                let after = renderer.frame(&terminal).unwrap();
+                rt.update(|s, _| s.term.frame = Some(Arc::new(after)));
+                let chat = [premul(CHAT_BG), premul(CHAT_BAR)];
+                let panel = [premul(PANEL_BG), premul(PANEL_BAR)];
+                for dt in [0., 1. / 60.] {
+                    rt.frame(dt);
+                    let case = format!("bare {bare}, reduced motion {reduced}, dt {dt}");
+                    let (chat_side, panel_side): (Vec<_>, Vec<_>) = rt
+                        .instances
+                        .iter()
+                        .partition(|q| q.rect[0] < CHAT_COLS * 10.);
+                    let fills = |side: &[&rune::render::Instance], glyphs: bool| -> Vec<[f32; 4]> {
+                        side.iter()
+                            .filter(|q| rune::compose::is_glyph(q) == glyphs)
+                            .map(|q| q.fill)
+                            .collect()
+                    };
+                    let count = |fills: &[[f32; 4]], c: u32| {
+                        fills.iter().filter(|&&f| f == premul(c)).count()
+                    };
+                    let chat_shapes = fills(&chat_side, false);
+                    assert!(
+                        chat_shapes.iter().all(|f| chat.contains(f))
+                            && count(&chat_shapes, CHAT_BG) == 1
+                            && count(&chat_shapes, CHAT_BAR) == 2,
+                        "{case}: the chat card and its bar, in their own colours {chat_shapes:?}"
+                    );
+                    let panel_shapes = fills(&panel_side, false);
+                    assert!(
+                        panel_shapes.iter().all(|f| panel.contains(f))
+                            && count(&panel_shapes, PANEL_BG) == 1
+                            && count(&panel_shapes, PANEL_BAR) == 4,
+                        "{case}: the panel keeps its background and bar {panel_shapes:?}"
+                    );
+                    let chat_text = fills(&chat_side, true);
+                    assert!(
+                        chat_text.len() >= 5 && chat_text.iter().all(|&f| f == premul(CHAT_FG)),
+                        "{case}: chat text {chat_text:?}"
+                    );
+                    let panel_text = fills(&panel_side, true);
+                    assert!(
+                        panel_text.len() >= 5 && panel_text.iter().all(|&f| f == premul(PANEL_FG)),
+                        "{case}: panel text {panel_text:?}"
+                    );
+                }
+            }
         }
     }
 
